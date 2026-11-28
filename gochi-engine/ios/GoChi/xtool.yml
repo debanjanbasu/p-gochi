@@ -1,5 +1,5 @@
 version: 1
-bundleID: com.debanjanbasu.p-gochi.GoChi
+bundleID: com.debanjanbasu.nanoai.GoChi
 targets:
   GoChi:
     type: executable
