@@ -120,6 +120,7 @@ fn main() {
             experts: Box::new(DenseExperts { gate_up, down, intermediate: d.intermediate }),
             attn_query: if i > 0 { Some(f32_vec(&a, &format!("{p}.attention_input.query"))) } else { None },
             mlp_query: f32_vec(&a, &format!("{p}.mlp_input.query")),
+            lora_attached: false,
         });
     }
     let mq = f32_vec(&a, "model.message_input.query");

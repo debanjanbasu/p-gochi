@@ -13,9 +13,11 @@
 //! `model.llm.attn_res.*`; the model expects HF-ish field names, mapped here.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::hybrid::HybridArtifact;
+use crate::lora::LoraAdapter;
 use crate::model::{
     ConvW, DenseMat, Dims, Experts, LayerW, Model, MsgGate, Project, VisitState,
 };
@@ -215,6 +217,7 @@ pub fn load_artifact<'a>(a: &'a HybridArtifact) -> Result<Model<'a>> {
                 None
             },
             mlp_query: small_vec(a, &format!("model.llm.attn_res.mlp_queries.{i}"))?,
+            lora_attached: false,
         });
     }
     // The two raw message-query banks merge into [n_loop, 4, hidden] in Q,K,V,MLP order.
@@ -248,6 +251,18 @@ pub fn load_artifact<'a>(a: &'a HybridArtifact) -> Result<Model<'a>> {
         message_queries,
     };
     Ok(model)
+}
+
+/// Attach a LoRA adapter to a loaded model.
+///
+/// This is a convenience wrapper around [`Model::attach_adapter`] for callers
+/// that load the adapter from disk. The adapter is cloned into an [`Arc`] so
+/// every wrapped projection shares one immutable copy.
+pub fn attach_adapter<'a>(
+    model: &mut Model<'a>,
+    adapter: &LoraAdapter,
+) -> Result<Arc<LoraAdapter>> {
+    model.attach_adapter(adapter)
 }
 
 /// Convenience: open the directory, then load.

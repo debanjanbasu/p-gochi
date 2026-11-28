@@ -12,9 +12,11 @@
 //! activation; the LM head is untied and truncated to the unpadded vocab.
 
 use serde_json::Value;
+use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::kv::LayerKv;
+use crate::lora::{LoraAdapter, LoraSlot, map_target, wrap_project};
 use rayon::prelude::*;
 use crate::ops::{
     attention_step, block_mix, expert_activation, full_log_scale, l2_clip, message_gate,
@@ -302,6 +304,8 @@ pub struct LayerW<'a> {
     pub experts: Box<dyn Experts + 'a>,
     pub attn_query: Option<Vec<f32>>,
     pub mlp_query: Vec<f32>,
+    /// Whether a LoRA delta has already been attached to this layer.
+    pub lora_attached: bool,
 }
 
 /// Per-visit state: KV cache plus four convolution histories.
@@ -353,6 +357,67 @@ pub struct Messages {
 }
 
 impl<'a> Model<'a> {
+    /// Apply a LoRA adapter to the attention projections and MLP router.
+    ///
+    /// Source tensor names are mapped explicitly by [`crate::lora::map_target`].
+    /// The adapter is shared by all wrapped projections and remains owned by the
+    /// caller through the returned [`Arc`]. Applying an adapter twice to the
+    /// same model is rejected to avoid stacking deltas unintentionally.
+    pub fn attach_adapter(&mut self, adapter: &LoraAdapter) -> Result<Arc<LoraAdapter>> {
+        if self.layers.iter().any(|layer| layer.lora_attached) {
+            return Err(Error::InvalidFormat(
+                "a LoRA adapter is already attached to this model".into(),
+            ));
+        }
+        // Validate every target before mutating the model so a rejected
+        // adapter cannot leave the model partially wrapped.
+        let mut mapped = Vec::with_capacity(adapter.targets.len());
+        for (target_index, target) in adapter.targets.iter().enumerate() {
+            let Some((layer, slot)) = map_target(&target.tensor)? else {
+                continue;
+            };
+            let Some(layer_w) = self.layers.get(layer) else {
+                return Err(Error::InvalidFormat(format!(
+                    "LoRA target `{}` refers to a layer outside the model",
+                    target.tensor
+                )));
+            };
+            let (rows, cols) = match slot {
+                LoraSlot::Wq => (layer_w.wq.rows(), layer_w.wq.cols()),
+                LoraSlot::Wk => (layer_w.wk.rows(), layer_w.wk.cols()),
+                LoraSlot::Wv => (layer_w.wv.rows(), layer_w.wv.cols()),
+                LoraSlot::Wo => (layer_w.wo.rows(), layer_w.wo.cols()),
+                LoraSlot::Wr => (layer_w.wr.rows(), layer_w.wr.cols()),
+                LoraSlot::GateAttn => (layer_w.gate_attn.rows(), layer_w.gate_attn.cols()),
+                LoraSlot::Router => (layer_w.router.rows(), layer_w.router.cols()),
+            };
+            if rows != target.out_features || cols != target.in_features {
+                return Err(Error::UnexpectedShape(
+                    target.tensor.clone(),
+                    vec![rows, cols],
+                ));
+            }
+            mapped.push((target_index, layer, slot));
+        }
+
+        let shared = Arc::new(adapter.clone());
+        for (target_index, layer_index, slot) in mapped {
+            let layer = &mut self.layers[layer_index];
+            let project = match slot {
+                LoraSlot::Wq => &mut layer.wq,
+                LoraSlot::Wk => &mut layer.wk,
+                LoraSlot::Wv => &mut layer.wv,
+                LoraSlot::Wo => &mut layer.wo,
+                LoraSlot::Wr => &mut layer.wr,
+                LoraSlot::GateAttn => &mut layer.gate_attn,
+                LoraSlot::Router => &mut layer.router,
+            };
+            wrap_project(project, Arc::clone(&shared), target_index);
+            layer.lora_attached = true;
+        }
+        Ok(shared)
+    }
+
     /// Run one token through the whole 48-visit schedule; returns logits.
     pub fn forward_token(&mut self, token: u32) -> Vec<f32> {
         let d = &self.dims;

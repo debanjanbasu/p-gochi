@@ -33,6 +33,7 @@ pub mod inkling;
 pub mod intn;
 pub mod kv;
 pub mod load_artifact;
+pub mod lora;
 pub mod lossless;
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 pub mod metal;
