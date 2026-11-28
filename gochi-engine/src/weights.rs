@@ -1,0 +1,248 @@
+//! Typed, zero-copy weight views over a [`HybridArtifact`].
+//!
+//! Two storage families appear in the v4 artifact:
+//! - **Dense 2-D matrices** (`kind == "matrix2d"`) are NVFP4: `<name>.weight`,
+//!   `<name>.weight_scale`, `<name>.weight_amax`, `<name>.weight_denom`, with
+//!   the true unpadded shape recorded in `manifest.json`.
+//! - **MoE experts** are stored **one tensor set per expert** so the engine can
+//!   touch only the experts the router picked:
+//!   `<base>.expert_codecs` (`U8 [E]`), `<base>.orig_shape` (`I64 [2]`),
+//!   `<base>.denom` (F32, NVFP4 sources), and per expert
+//!   `<base>.expertNNNN.{codes,scale,bias}` for affine intN or
+//!   `<base>.expertNNNN.{codes,scale,amax}` for the lossless NVFP4 fallback.
+//!
+//! Codec ids: `2 | 3 | 4` = affine intN, `250` = NVFP4 verbatim,
+//! `251` = MXFP8 verbatim.
+
+use crate::error::{Error, Result};
+use crate::hybrid::HybridArtifact;
+use crate::intn::IntnRef;
+use crate::nvfp4::Nvfp4Ref;
+
+/// Codec id marking an expert kept as source NVFP4 bytes (lossless).
+pub const CODEC_NVFP4: u8 = 250;
+/// Codec id marking an expert kept as source MXFP8 bytes (lossless).
+pub const CODEC_MXFP8: u8 = 251;
+
+/// Any matrix the engine can multiply by, borrowed from the artifact.
+#[derive(Debug, Clone, Copy)]
+pub enum WeightRef<'a> {
+    Intn(IntnRef<'a>),
+    Nvfp4(Nvfp4Ref<'a>),
+    /// Row-major BF16 matrix (verbatim tensors, small).
+    Bf16 {
+        data: &'a [u8],
+        rows: usize,
+        cols: usize,
+    },
+    /// Row-major F32 matrix (verbatim tensors, small).
+    F32 {
+        data: &'a [u8],
+        rows: usize,
+        cols: usize,
+    },
+}
+
+impl<'a> WeightRef<'a> {
+    /// Output feature count (rows of the stored matrix).
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        match self {
+            Self::Intn(w) => w.rows,
+            Self::Nvfp4(w) => w.rows,
+            Self::Bf16 { rows, .. } | Self::F32 { rows, .. } => *rows,
+        }
+    }
+
+    /// Input feature count (columns of the stored matrix).
+    #[must_use]
+    pub fn cols(&self) -> usize {
+        match self {
+            Self::Intn(w) => w.cols,
+            Self::Nvfp4(w) => w.cols,
+            Self::Bf16 { cols, .. } | Self::F32 { cols, .. } => *cols,
+        }
+    }
+
+    /// `y = W^T x`: the universal projection form, `x` length `cols`, output
+    /// length `rows`.
+    #[must_use]
+    pub fn matvec(&self, x: &[f32]) -> Vec<f32> {
+        match self {
+            Self::Intn(w) => w.matvec(x),
+            Self::Nvfp4(w) => w.matvec(x),
+            Self::Bf16 { data, rows, cols } => {
+                let mut out = vec![0.0_f32; *rows];
+                for (r, o) in out.iter_mut().enumerate() {
+                    let mut acc = 0.0_f32;
+                    for c in 0..*cols {
+                        let i = 2 * (r * cols + c);
+                        let w = f32::from(half::bf16::from_le_bytes([data[i], data[i + 1]]));
+                        acc += w * x[c];
+                    }
+                    *o = acc;
+                }
+                out
+            }
+            Self::F32 { data, rows, cols } => {
+                let mut out = vec![0.0_f32; *rows];
+                for (r, o) in out.iter_mut().enumerate() {
+                    let mut acc = 0.0_f32;
+                    for c in 0..*cols {
+                        let i = 4 * (r * cols + c);
+                        let w = f32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+                        acc += w * x[c];
+                    }
+                    *o = acc;
+                }
+                out
+            }
+        }
+    }
+
+    /// Materialize the matrix (golden tests and debugging only).
+    #[must_use]
+    pub fn to_dense(&self) -> Vec<f32> {
+        match self {
+            Self::Intn(w) => w.to_dense(),
+            Self::Nvfp4(w) => w.to_dense(),
+            Self::Bf16 { data, rows, cols } => {
+                let mut out = vec![0.0_f32; rows * cols];
+                for (i, o) in out.iter_mut().enumerate() {
+                    *o = f32::from(half::bf16::from_le_bytes([data[2 * i], data[2 * i + 1]]));
+                }
+                out
+            }
+            Self::F32 { data, rows, cols } => {
+                let mut out = vec![0.0_f32; rows * cols];
+                for (i, o) in out.iter_mut().enumerate() {
+                    *o = f32::from_le_bytes([
+                        data[4 * i],
+                        data[4 * i + 1],
+                        data[4 * i + 2],
+                        data[4 * i + 3],
+                    ]);
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Load one dense NVFP4 matrix (`kind == "matrix2d"`).
+pub fn dense_nvfp4<'a>(artifact: &'a HybridArtifact, name: &str) -> Result<Nvfp4Ref<'a>> {
+    // `name` may be the manifest key (`...wq_du.weight`) or the piece prefix
+    // (`...wq_du`); pieces are at `<key>.weight{,_scale,_amax,_denom}` where the
+    // key already ends in `.weight` for matrix2d tensors.
+    let key = if artifact.original_shape(name).is_some() {
+        name.to_string()
+    } else {
+        // `name` may already be the full piece prefix `...wq_du.weight`; the
+        // manifest key is that minus the trailing `.weight`.
+        name.strip_suffix(".weight").map(|b| b.to_string()).unwrap_or_else(|| format!("{name}.weight"))
+    };
+    if std::env::var("GOCHI_DBG").is_ok() { eprintln!("dense_nvfp4 name={name} key={key}"); }
+    let shape = artifact
+        .original_shape(&key)
+        .ok_or_else(|| Error::MissingTensor(format!("{key} (manifest entry)")))?;
+    if shape.len() != 2 {
+        return Err(Error::UnexpectedShape(name.to_string(), shape.to_vec()));
+    }
+    let amax = artifact.f32(&format!("{key}.weight_amax"))?;
+    let denom = artifact.f32(&format!("{key}.weight_denom"))?;
+    Ok(Nvfp4Ref::new(
+        artifact.bytes(&format!("{key}.weight"))?,
+        artifact.bytes(&format!("{key}.weight_scale"))?,
+        amax[0],
+        denom[0],
+        shape[0],
+        shape[1],
+    ))
+}
+
+/// A lazily-indexed bank of per-expert matrices for one `w13_weight`/`w2_weight`.
+pub struct ExpertBank<'a> {
+    artifact: &'a HybridArtifact,
+    base: String,
+    pub experts: usize,
+    pub out_features: usize,
+    pub in_features: usize,
+    codecs: Vec<u8>,
+    denom: f32,
+}
+
+impl<'a> ExpertBank<'a> {
+    /// Read the bank's metadata (a few hundred bytes); no expert payload is
+    /// touched until [`ExpertBank::expert`] is called.
+    pub fn load(artifact: &'a HybridArtifact, base: &str) -> Result<Self> {
+        let shape = artifact.i64_shape(&format!("{base}.orig_shape"))?;
+        if shape.len() != 2 {
+            return Err(Error::UnexpectedShape(base.to_string(), shape));
+        }
+        let codecs = artifact.bytes(&format!("{base}.expert_codecs"))?.to_vec();
+        let denom = match artifact.f32(&format!("{base}.denom")) {
+            Ok(d) => d[0],
+            Err(_) => 2688.0,
+        };
+        Ok(Self {
+            artifact,
+            base: base.to_string(),
+            experts: codecs.len(),
+            out_features: shape[0],
+            in_features: shape[1],
+            codecs,
+            denom,
+        })
+    }
+
+    /// Codec id of expert `e`.
+    #[must_use]
+    pub fn codec(&self, e: usize) -> u8 {
+        self.codecs[e]
+    }
+
+    /// Borrow expert `e`'s matrix. Only that expert's pages are read.
+    pub fn expert(&self, e: usize) -> Result<WeightRef<'a>> {
+        if e >= self.experts {
+            return Err(Error::InvalidFormat(format!(
+                "{}: expert {e} out of range {}",
+                self.base, self.experts
+            )));
+        }
+        let name = format!("{}.expert{e:04}", self.base);
+        let (out_f, in_f) = (self.out_features, self.in_features);
+        let codes = self.artifact.bytes(&format!("{name}.codes"))?;
+        let scale = self.artifact.bytes(&format!("{name}.scale"))?;
+        match self.codecs[e] {
+            bits @ (2 | 3 | 4) => {
+                let bias = self.artifact.bytes(&format!("{name}.bias"))?;
+                Ok(WeightRef::Intn(IntnRef::new(codes, scale, bias, bits, out_f, in_f)))
+            }
+            CODEC_NVFP4 => {
+                let amax = self.artifact.f32(&format!("{name}.amax"))?;
+                Ok(WeightRef::Nvfp4(Nvfp4Ref::new(
+                    codes, scale, amax[0], self.denom, out_f, in_f,
+                )))
+            }
+            other => Err(Error::InvalidFormat(format!(
+                "{name}: unsupported codec id {other}"
+            ))),
+        }
+    }
+
+    /// `y = W_e^T x` for one expert.
+    pub fn matvec(&self, e: usize, x: &[f32]) -> Result<Vec<f32>> {
+        Ok(self.expert(e)?.matvec(x))
+    }
+
+    /// Total stored bytes of expert `e` (codes + scales + bias/amax).
+    pub fn expert_bytes(&self, e: usize) -> Result<usize> {
+        let name = format!("{}.expert{e:04}", self.base);
+        let mut total = self.artifact.bytes(&format!("{name}.codes"))?.len()
+            + self.artifact.bytes(&format!("{name}.scale"))?.len();
+        if matches!(self.codecs[e], 2 | 3 | 4) {
+            total += self.artifact.bytes(&format!("{name}.bias"))?.len();
+        }
+        Ok(total)
+    }
+}

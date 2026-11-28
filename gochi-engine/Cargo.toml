@@ -1,0 +1,36 @@
+[package]
+name = "gochi-engine"
+version = "0.1.0"
+description = "Hyper-optimized Apple Silicon inference engine for LittleBit-2 compressed models (Inkling-2-Mini)"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+default = []
+metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"]
+
+[dependencies]
+half = { version = "2.7", features = ["bytemuck"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+memmap2 = "0.9"
+thiserror = "2"
+zstd = { version = "0.14", default-features = false }
+rayon = "1.12"
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2 = { version = "0.6.5", optional = true }
+objc2-foundation = { version = "0.3.2", optional = true }
+objc2-metal = { version = "0.3.2", optional = true }
+
+[[example]]
+name = "bench_metal"
+required-features = ["metal"]
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

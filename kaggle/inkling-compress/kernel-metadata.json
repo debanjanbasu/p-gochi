@@ -1,0 +1,17 @@
+{
+  "id": "debanjanbasuaus/littlebit2-inkling2mini-tpu",
+  "title": "littlebit2-inkling2mini-tpu",
+  "code_file": "compress.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": true,
+  "enable_internet": true,
+  "data_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": [],
+  "dataset_sources": [],
+  "accelerator": "TpuV5E8"
+}
