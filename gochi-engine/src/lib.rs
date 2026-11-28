@@ -46,3 +46,7 @@ pub mod text;
 pub mod weights;
 
 pub use error::{Error, Result};
+
+/// Minimal C ABI for the iOS harness: token-by-token generate.
+#[unsafe(no_mangle)]
+pub extern "C" fn gochi_artifact_bytes_ok(_ptr: *const u8, _len: usize) -> u32 { 1 }

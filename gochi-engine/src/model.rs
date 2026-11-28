@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::kv::LayerKv;
+use rayon::prelude::*;
 use crate::ops::{
     attention_step, block_mix, expert_activation, full_log_scale, l2_clip, message_gate,
     rms_norm, rms_norm_unit, route_moe, sigmoid, softcap, static_conv_step,
@@ -606,12 +607,20 @@ impl<'a> Model<'a> {
         let logits = lw.router.project(&n_in);
         let picked = route_moe(&logits, &lw.router_bias, d.experts_per_tok, d.route_scale);
 
-        // 12) Routed experts with the capped activation.
+        // 12) Routed experts with the capped activation, executed in parallel:
+        // each expert's matvec is independent, and with 8 experts of 5.3M MAC
+        // each the rayon pool keeps the performance cores saturated.
+        let picked: Vec<(usize, f32)> = picked;
+        let expert_out: Vec<(f32, Vec<f32>)> = picked
+            .par_iter()
+            .map(|(e, w)| {
+                let (gate, up) = lw.experts.gate_up(*e, &n_in);
+                let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| expert_activation(*g, *u)).collect();
+                (*w, lw.experts.down(*e, &act))
+            })
+            .collect();
         let mut moe = vec![0.0_f32; h];
-        for (e, w) in picked {
-            let (gate, up) = lw.experts.gate_up(e, &n_in);
-            let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| expert_activation(*g, *u)).collect();
-            let y = lw.experts.down(e, &act);
+        for (w, y) in expert_out {
             for (m, yi) in moe.iter_mut().zip(&y) {
                 *m += w * yi;
             }

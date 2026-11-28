@@ -1,0 +1,19 @@
+{
+  "" : {
+    "diagnostics" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out/Intermediates.noindex/GoChi.build/Debug-iphoneos/GoChi-t.build/Objects-normal/arm64/GoChi-primary.dia",
+    "emit-module-dependencies" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out/Intermediates.noindex/GoChi.build/Debug-iphoneos/GoChi-t.build/Objects-normal/arm64/GoChi-primary-emit-module.d",
+    "emit-module-diagnostics" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out/Intermediates.noindex/GoChi.build/Debug-iphoneos/GoChi-t.build/Objects-normal/arm64/GoChi-primary-emit-module.dia",
+    "pch" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out/Intermediates.noindex/GoChi.build/Debug-iphoneos/GoChi-t.build/Objects-normal/arm64/GoChi-primary-Bridging-header.pch",
+    "swift-dependencies" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out/Intermediates.noindex/GoChi.build/Debug-iphoneos/GoChi-t.build/Objects-normal/arm64/GoChi-primary.swiftdeps"
+  },
+  "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/Sources/GoChi/GoChiApp.swift" : {
+    "const-values" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out/Intermediates.noindex/GoChi.build/Debug-iphoneos/GoChi-t.build/Objects-normal/arm64/GoChiApp.swiftconstvalues",
+    "dependencies" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out/Intermediates.noindex/GoChi.build/Debug-iphoneos/GoChi-t.build/Objects-normal/arm64/GoChiApp.d",
+    "diagnostics" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out/Intermediates.noindex/GoChi.build/Debug-iphoneos/GoChi-t.build/Objects-normal/arm64/GoChiApp.dia",
+    "index-unit-output-path" : "/GoChi.build/Debug-iphoneos/GoChi-t.build/Objects-normal/arm64/GoChiApp.o",
+    "llvm-bc" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out/Intermediates.noindex/GoChi.build/Debug-iphoneos/GoChi-t.build/Objects-normal/arm64/GoChiApp.bc",
+    "object" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out/Intermediates.noindex/GoChi.build/Debug-iphoneos/GoChi-t.build/Objects-normal/arm64/GoChiApp.o",
+    "swift-dependencies" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out/Intermediates.noindex/GoChi.build/Debug-iphoneos/GoChi-t.build/Objects-normal/arm64/GoChiApp.swiftdeps",
+    "swiftmodule" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out/Intermediates.noindex/GoChi.build/Debug-iphoneos/GoChi-t.build/Objects-normal/arm64/GoChiApp~partial.swiftmodule"
+  }
+}

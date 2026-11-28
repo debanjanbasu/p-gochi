@@ -1,0 +1,128 @@
+{
+  "buildCommand" : {
+    "command" : "build",
+    "skipDependencies" : false,
+    "style" : "buildOnly"
+  },
+  "configuredTargets" : [
+    {
+      "guid" : "ALL-EXCLUDING-TESTS",
+      "parameters" : {
+        "action" : "build",
+        "activeRunDestination" : {
+          "disableOnlyActiveArch" : false,
+          "hostTargetedPlatform" : null,
+          "platform" : "iphoneos",
+          "sdk" : "iphoneos",
+          "sdkVariant" : null,
+          "supportedArchitectures" : [
+
+          ],
+          "targetArchitecture" : "arm64"
+        },
+        "arenaInfo" : {
+          "buildIntermediatesPath" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out/Intermediates.noindex",
+          "buildProductsPath" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out/Products",
+          "derivedDataPath" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out",
+          "indexDataStoreFolderPath" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out",
+          "indexEnableDataStore" : false,
+          "indexPCHPath" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out",
+          "pchPath" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out/PCH"
+        },
+        "configurationName" : "Debug",
+        "overrides" : {
+          "synthesized" : {
+            "table" : {
+              "ADD_TOOLCHAIN_CONCURRENCY_BACK_DEPLOY_RPATH" : "YES",
+              "ADD_TOOLCHAIN_SPAN_BACK_DEPLOY_RPATH" : "YES",
+              "CC" : "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang",
+              "CLANG_COVERAGE_MAPPING" : "NO",
+              "COLOR_DIAGNOSTICS" : "NO",
+              "DEAD_CODE_STRIPPING" : "YES",
+              "LM_SKIP_METADATA_EXTRACTION" : "YES",
+              "ONLY_ACTIVE_ARCH" : "YES",
+              "OTHER_CFLAGS" : "$(inherited)",
+              "OTHER_CFLAGS[__destination_platform=YES]" : "$(inherited)",
+              "OTHER_CPLUSPLUSFLAGS" : "$(inherited)",
+              "OTHER_CPLUSPLUSFLAGS[__destination_platform=YES]" : "$(inherited)",
+              "OTHER_LDFLAGS" : "$(inherited) $(OTHER_LDFLAGS_SWIFTC_LINKER_DRIVER_$(LINKER_DRIVER))",
+              "OTHER_LDFLAGS[__destination_platform=YES]" : "$(inherited)",
+              "OTHER_LDFLAGS_SWIFTC_LINKER_DRIVER_swiftc" : "$(inherited)",
+              "OTHER_LDFLAGS_SWIFTC_LINKER_DRIVER_swiftc[__destination_platform=YES]" : "$(inherited)",
+              "OTHER_SWIFT_FLAGS" : "$(inherited)",
+              "OTHER_SWIFT_FLAGS[__destination_platform=YES]" : "$(inherited)",
+              "STRIP_INSTALLED_PRODUCT" : "NO",
+              "SWIFT_EXEC" : "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc",
+              "SWIFT_FORCE_STATIC_LINK_STDLIB" : "NO",
+              "TOOLCHAINS" : "com.apple.dt.toolchain.Metal.32023.925.10 com.apple.dt.toolchain.XcodeDefault $(inherited)"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "continueBuildingAfterErrors" : false,
+  "dependencyScope" : "workspace",
+  "enableIndexBuildArena" : false,
+  "hideShellScriptEnvironment" : true,
+  "parameters" : {
+    "action" : "build",
+    "activeRunDestination" : {
+      "disableOnlyActiveArch" : false,
+      "hostTargetedPlatform" : null,
+      "platform" : "iphoneos",
+      "sdk" : "iphoneos",
+      "sdkVariant" : null,
+      "supportedArchitectures" : [
+
+      ],
+      "targetArchitecture" : "arm64"
+    },
+    "arenaInfo" : {
+      "buildIntermediatesPath" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out/Intermediates.noindex",
+      "buildProductsPath" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out/Products",
+      "derivedDataPath" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out",
+      "indexDataStoreFolderPath" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out",
+      "indexEnableDataStore" : false,
+      "indexPCHPath" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out",
+      "pchPath" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi/.build/out/PCH"
+    },
+    "configurationName" : "Debug",
+    "overrides" : {
+      "synthesized" : {
+        "table" : {
+          "ADD_TOOLCHAIN_CONCURRENCY_BACK_DEPLOY_RPATH" : "YES",
+          "ADD_TOOLCHAIN_SPAN_BACK_DEPLOY_RPATH" : "YES",
+          "CC" : "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang",
+          "CLANG_COVERAGE_MAPPING" : "NO",
+          "COLOR_DIAGNOSTICS" : "NO",
+          "DEAD_CODE_STRIPPING" : "YES",
+          "LM_SKIP_METADATA_EXTRACTION" : "YES",
+          "ONLY_ACTIVE_ARCH" : "YES",
+          "OTHER_CFLAGS" : "$(inherited)",
+          "OTHER_CFLAGS[__destination_platform=YES]" : "$(inherited)",
+          "OTHER_CPLUSPLUSFLAGS" : "$(inherited)",
+          "OTHER_CPLUSPLUSFLAGS[__destination_platform=YES]" : "$(inherited)",
+          "OTHER_LDFLAGS" : "$(inherited) $(OTHER_LDFLAGS_SWIFTC_LINKER_DRIVER_$(LINKER_DRIVER))",
+          "OTHER_LDFLAGS[__destination_platform=YES]" : "$(inherited)",
+          "OTHER_LDFLAGS_SWIFTC_LINKER_DRIVER_swiftc" : "$(inherited)",
+          "OTHER_LDFLAGS_SWIFTC_LINKER_DRIVER_swiftc[__destination_platform=YES]" : "$(inherited)",
+          "OTHER_SWIFT_FLAGS" : "$(inherited)",
+          "OTHER_SWIFT_FLAGS[__destination_platform=YES]" : "$(inherited)",
+          "STRIP_INSTALLED_PRODUCT" : "NO",
+          "SWIFT_EXEC" : "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc",
+          "SWIFT_FORCE_STATIC_LINK_STDLIB" : "NO",
+          "TOOLCHAINS" : "com.apple.dt.toolchain.Metal.32023.925.10 com.apple.dt.toolchain.XcodeDefault $(inherited)"
+        }
+      }
+    }
+  },
+  "recordBuildBacktraces" : false,
+  "schedulerLaneWidthOverride" : 8,
+  "schemeCommand" : "launch",
+  "showNonLoggedProgress" : true,
+  "useDryRun" : false,
+  "useImplicitDependencies" : false,
+  "useLegacyBuildLocations" : false,
+  "useParallelTargets" : true
+}

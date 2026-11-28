@@ -1,0 +1,8 @@
+Target dependency graph (4 targets)
+Target 'AllExcludingTests' in project 'Aggregate'
+➜ Explicit dependency on target 'GoChi-App-product' in project 'GoChi-Builder'
+Target 'GoChi-App-product' in project 'GoChi-Builder'
+➜ Explicit dependency on target 'GoChi-product' in project 'GoChi'
+Target 'GoChi-product' in project 'GoChi'
+➜ Explicit dependency on target 'GoChi' in project 'GoChi'
+Target 'GoChi' in project 'GoChi' (no dependencies)

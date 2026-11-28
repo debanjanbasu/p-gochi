@@ -1,0 +1,27 @@
+{
+  "object" : {
+    "artifacts" : [
+
+    ],
+    "dependencies" : [
+      {
+        "basedOn" : null,
+        "packageRef" : {
+          "identity" : "gochi",
+          "kind" : "fileSystem",
+          "location" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi",
+          "name" : "GoChi"
+        },
+        "state" : {
+          "name" : "fileSystem",
+          "path" : "/Users/debanjanbasu/MyProjects/p-gochi/gochi-engine/ios/GoChi"
+        },
+        "subpath" : "gochi"
+      }
+    ],
+    "prebuilts" : [
+
+    ]
+  },
+  "version" : 7
+}
