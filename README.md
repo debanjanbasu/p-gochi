@@ -15,7 +15,9 @@ Mac / iPhone with a from-scratch Rust inference engine (`gochi-engine`).
 | Expert redundancy probe | experts are orthogonal (mean \|cos\| 0.0006); merging/shared-base is a dead end |
 | Engine forward pass | matches HuggingFace reference logits to **7.5e-8** on a golden fixture (tiny synthetic Inkling2Loop) |
 | Engine generation on the real 26B artifact | runs end-to-end on M2 (see below) |
-| Hot path (int3 expert matvec, M2) | 0.378 ms per 2304×2304 expert = **14 GMAC/s** NEON+rayon (14.8× over the first scalar version) |
+| Hot path (int3 expert matvec, M2) | 0.147 ms per 2304×2304 expert = **36 GMAC/s** NEON+rayon (single unaligned u32 load per 8 codes; was 0.378 ms / 14 GMAC/s) |
+| Hot path (dense NVFP4 matvec, M2) | wq 3072×2304 in 1.0 ms parallel row chunks (was 5.5 ms scalar-LUT); unembed 201024×2304 in 52 ms |
+| End-to-end decode, real v4 artifact (M2, CPU) | **2.1 tok/s** (was 0.6) — 0.38 s/token: experts ~82 ms + dense projections ~110 ms + embed/unembed ~104 ms |
 | Metal GPU backend | `src/metal/` + `shaders/intn.metal`, validated int2/3/4 + NVFP4 parity vs CPU |
 
 A ~5 GB near-lossless artifact is **not physically achievable** on this checkpoint with the

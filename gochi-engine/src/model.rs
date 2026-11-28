@@ -375,7 +375,6 @@ impl<'a> Model<'a> {
         for (vi, &(layer, pass)) in schedule.iter().enumerate() {
             // Later core passes restart from the pre-loop state and receive messages.
             let is_core = layer >= d.core_start && layer < d.core_end;
-            let is_last_core_visit = is_core && layer == d.core_end - 1;
 
             let messages = if pass > 0 && is_core {
                 if layer == d.core_start {

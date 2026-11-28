@@ -226,6 +226,10 @@ impl HybridArtifact {
             })?,
         );
         std::io::copy(&mut decoder, &mut writer)?;
+        // Tail padding: the intN NEON kernel does one unaligned u32 load per
+        // 8 codes, which can read up to 3 bytes past a tensor's end (masked
+        // lanes never use them). Zero-fill keeps those loads inside the mmap.
+        std::io::Write::write_all(&mut writer, &[0u8; 8])?;
         writer.flush()?;
         drop(writer);
         std::fs::rename(&tmp, &out).map_err(|source| Error::Io {

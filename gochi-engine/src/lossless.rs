@@ -13,7 +13,6 @@
 
 use crate::error::Result;
 use std::io::Read;
-use std::io::Write;
 
 /// Transpose 4-byte streams `(b0,b1,b2,b3)` → `[all b0, all b1, all b2, all b3]`.
 #[must_use]

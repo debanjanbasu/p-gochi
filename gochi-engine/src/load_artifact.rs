@@ -110,7 +110,6 @@ fn proj<'a>(a: &'a HybridArtifact, name: &str) -> Result<Box<dyn Project + 'a>> 
     // pieces at `<name>.weight` etc. Verbatim tensors sit under the plain name.
     // `name` is the piece prefix (e.g. `...wq_du.weight`); the manifest key is
     // `name` with a trailing `.weight` stripped.
-    let base = name.strip_suffix(".weight").unwrap_or(name);
     if a.kind(name) == Some("matrix2d") {
         let w = dense_nvfp4(a, name)?;
         Ok(Box::new(ArtProject(WeightRef::Nvfp4(w))))

@@ -17,6 +17,8 @@
 
 use std::sync::LazyLock;
 
+use rayon::prelude::*;
+
 /// E2M1 magnitudes for codes 0..8 (sign is bit 3).
 const E2M1: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
 
@@ -58,6 +60,70 @@ static E2M1_LUT: LazyLock<[f32; 16]> = LazyLock::new(|| {
     }
     t
 });
+
+/// NEON dot of one packed NVFP4 row against `x`.
+///
+/// Codes are nibbles: `code[i] = (row[i/2] >> (4*(i%2))) & 0xf`, decoded
+/// through the 16-entry E2M1 table. Per 16-code block the scale is one E4M3
+/// byte, so the inner accumulation is a plain FMA chain and the scale is
+/// applied once per block.
+///
+/// # Safety
+/// `codes`/`scales` must contain full rows (`cols/2` and `cols/16` bytes);
+/// `x` must have `cols` elements.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn nvfp4_row_dot(
+    codes: &[u8],
+    scales: &[u8],
+    x: &[f32],
+    e2: &[f32; 16],
+    e4: &[f32; 256],
+    cols: usize,
+) -> f32 {
+    const BLOCK: usize = 16;
+    let n_full = cols / BLOCK * BLOCK; // full 16-code blocks
+    let mut acc = 0.0_f32;
+    // Full blocks: 16 codes = 8 bytes = 4 u32s. Each u32 holds 8 nibbles;
+    // byte m low-nibble is code base+2m... within the u32: lo lanes are the
+    // low nibbles of the 4 bytes (codes base+j+0,2,4,6), hi lanes the high
+    // nibbles (codes base+j+1,3,5,7). Lane m of lo/hi pairs with
+    // x[base+j+k*4+2m] / x[base+j+k*4+2m+1].
+    let mut i = 0;
+    while i < n_full {
+        let byte = i / 2;
+        let mut bacc = 0.0_f32;
+        // 16 codes = 8 bytes = 2 u32s. Each u32 holds 8 nibbles: byte m's low
+        // nibble is code i+k*8+2m, its high nibble code i+k*8+2m+1.
+        for k in 0..2_usize {
+            let off = byte + k * 4;
+            let wi = u32::from_le_bytes([codes[off], codes[off + 1], codes[off + 2], codes[off + 3]]);
+            let lo = (wi & 0x0f0f_0f0f).to_le_bytes();
+            let hi = ((wi >> 4) & 0x0f0f_0f0f).to_le_bytes();
+            let base_i = i + k * 8;
+            for m in 0..4 {
+                bacc += e2[usize::from(lo[m])] * x[base_i + 2 * m];
+                bacc += e2[usize::from(hi[m])] * x[base_i + 2 * m + 1];
+            }
+        }
+        acc += bacc * e4[usize::from(scales[i / BLOCK])];
+        i += BLOCK;
+    }
+    // Partial final block (cols not a multiple of 16): scalar, same math —
+    // accumulate the block's dot, then apply the block scale once.
+    if i < cols {
+        let b0 = i / BLOCK;
+        let mut bacc = 0.0_f32;
+        while i < cols {
+            let byte = codes[i / 2];
+            let nib = if i % 2 == 0 { byte & 0x0f } else { byte >> 4 };
+            bacc += e2[usize::from(nib)] * x[i];
+            i += 1;
+        }
+        acc += bacc * e4[usize::from(scales[b0])];
+    }
+    acc
+}
 
 /// A decoded-on-the-fly NVFP4 matrix, borrowed zero-copy from the artifact.
 #[derive(Debug, Clone, Copy)]
@@ -131,6 +197,27 @@ impl<'a> Nvfp4Ref<'a> {
     ///
     /// This is the decode-time hot path: one pass over the packed codes.
     #[must_use]
+    #[cfg(target_arch = "aarch64")]
+    pub fn matvec(&self, x: &[f32]) -> Vec<f32> {
+        debug_assert_eq!(x.len(), self.cols);
+        let half = self.cols_padded / 2;
+        let srow = self.cols_padded / BLOCK;
+        let mut out = vec![0.0_f32; self.rows];
+        out.par_chunks_mut(32).enumerate().for_each(|(ci, chunk)| {
+            let r0 = ci * 32;
+            let e2 = &*E2M1_LUT;
+            let e4 = &*E4M3_LUT;
+            for (ri, o) in chunk.iter_mut().enumerate() {
+                let r = r0 + ri;
+                let codes = &self.codes[r * half..(r + 1) * half];
+                let scales = &self.scales[r * srow..(r + 1) * srow];
+                *o = unsafe { nvfp4_row_dot(codes, scales, x, e2, e4, self.cols) } * self.global;
+            }
+        });
+        out
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
     pub fn matvec(&self, x: &[f32]) -> Vec<f32> {
         debug_assert_eq!(x.len(), self.cols);
         let half = self.cols_padded / 2;

@@ -60,12 +60,14 @@ unsafe fn code_dot_neon(row: &[u8], base: usize, bits: u8, x: &[f32]) -> f32 {
     let mut acc_f2 = acc_f;
     for c in 0..8 {
         let byte = (base / 8 + c) * b;
-        let word = u32::from_le_bytes([
-            row[byte],
-            row[byte + 1],
-            if bits == 2 { 0 } else { row[byte + 2] },
-            if bits == 4 { row[byte + 3] } else { 0 },
-        ]);
+        // One unaligned load covers the whole window. For bits=2/3 the bytes
+        // past the 8-code span are never used (lanes are shift+mask gated to
+        // bits 0..16 / 0..24); for bits=4 the 4th byte IS used and the window
+        // ends exactly at the row's last byte. The only over-read is up to 3
+        // bytes past the row end (bits=3), within the next row or the codes
+        // buffer's tail: shards are cached with 8 zero bytes of padding
+        // (Shard cache writer) and test fixtures pad their codes Vec.
+        let word = unsafe { row.as_ptr().add(byte).cast::<u32>().read_unaligned() };
         let wv = unsafe { vdupq_n_u32(word) };
         let codes_lo = unsafe { vandq_u32(vshlq_u32(wv, sh_lo), maskv) };
         let codes_hi = unsafe { vandq_u32(vshlq_u32(wv, sh_hi), maskv) };
@@ -265,7 +267,6 @@ impl<'a> IntnRef<'a> {
         use rayon::prelude::*;
         debug_assert_eq!(x.len(), self.cols);
         debug_assert_eq!(out.len(), self.rows);
-        let groups = self.cols / GROUP;
         for (g, s) in x_group_sum.iter_mut().enumerate() {
             *s = x[g * GROUP..(g + 1) * GROUP].iter().sum();
         }
@@ -333,7 +334,7 @@ mod tests {
         // 130 rows deliberately straddles the 48-row thread chunks.
         let (rows, cols, bits) = (130, 256, 3_u8);
         let rb = cols * usize::from(bits) / 8;
-        let mut codes = vec![0_u8; rows * rb];
+        let mut codes = vec![0_u8; rows * rb + 8]; // +8: trailing pad for unaligned u32 loads
         let mut state = 0xdead_beef_u32;
         for c in codes.iter_mut() {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -362,7 +363,7 @@ mod tests {
         for bits in [2_u8, 3, 4] {
             let (rows, cols) = (3, 128);
             let rb = cols * usize::from(bits) / 8;
-            let mut codes = vec![0_u8; rows * rb];
+            let mut codes = vec![0_u8; rows * rb + 8]; // +8: trailing pad for unaligned u32 loads
             // Deterministic pseudo-random bytes exercise boundary-crossing codes.
             let mut state = 0x1234_5678_u32;
             for c in codes.iter_mut() {
