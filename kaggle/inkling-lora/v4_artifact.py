@@ -449,14 +449,19 @@ def install_expert_decoders(model: torch.nn.Module, artifact_dir: str | Path) ->
     return stats
 
 
-def _patch_experts_module(mod, w13: ExpertCodecs, w2: ExpertCodecs) -> None:
-    import torch.nn.functional as F
+def _patch_experts_module(mod, w13: "ExpertCodecs", w2: "ExpertCodecs") -> None:
+    """Vectorized expert forward: decode each *unique* routed expert once per
+    call and batch the matmuls over all (token, slot) pairs that use it.
 
+    Per-token Python loops over 2304x2304 decodes are unusably slow for
+    training; this groups by expert so each expert is decoded and its three
+    matmuls run once as a batched GEMM over the tokens that route to it.
+    """
     act_fn = mod.act_fn  # Inkling2LoopSoftcappedSwiGLU
     hidden = mod.hidden_dim
     inter = mod.intermediate_dim
     n_exp = mod.num_experts
-    cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
     def get_w(e: int):
         if e not in cache:
@@ -465,28 +470,38 @@ def _patch_experts_module(mod, w13: ExpertCodecs, w2: ExpertCodecs) -> None:
             up_w = m13[1::2]                              # [inter, hidden]
             down_w = w2.decode(e, hidden, inter)          # [hidden, inter]
             cache[e] = (gate_w, up_w, down_w)
-            if len(cache) > 64:
+            if len(cache) > 256:
                 cache.clear()
         return cache[e]
 
     def forward(hidden_states: torch.Tensor, top_k_index: torch.Tensor,
                 top_k_weights: torch.Tensor) -> torch.Tensor:
-        final = torch.zeros_like(hidden_states, dtype=torch.float32)
-        # top_k_index: [T, K], top_k_weights: [T, K]
+        final = torch.zeros(hidden_states.shape[0], hidden,
+                            dtype=torch.float32, device=hidden_states.device)
         T, K = top_k_index.shape
+        x = hidden_states.float()                      # [T, H]
+        # group token-slot pairs by expert
+        groups: dict[int, tuple[list[int], list[float]]] = {}
         for t in range(T):
-            x = hidden_states[t].float()  # [H]
             for k in range(K):
                 e = int(top_k_index[t, k])
                 if e >= n_exp:
                     continue
-                w = float(top_k_weights[t, k])
-                gate_w, up_w, down_w = get_w(e)
-                gate = x @ gate_w.T
-                up = x @ up_w.T
-                act = act_fn(gate, up)  # [inter] softcapped swiglu, fp32
-                y = act @ down_w.T      # [hidden]
-                final[t] += w * y
+                w = float(top_k_weights[t, k].detach())
+                if w == 0.0:
+                    continue
+                g = groups.setdefault(e, ([], []))
+                g[0].append(t)
+                g[1].append(w)
+        for e, (toks, ws) in groups.items():
+            gate_w, up_w, down_w = get_w(e)
+            xt = x[toks]                                # [n, H]
+            gate = xt @ gate_w.T                        # [n, inter]
+            up = xt @ up_w.T                            # [n, inter]
+            act = act_fn(gate, up)                      # [n, inter] fp32
+            y = act @ down_w.T                          # [n, hidden]
+            wcol = torch.tensor(ws, dtype=torch.float32, device=x.device).unsqueeze(1)
+            final[toks] += wcol * y
         return final.to(hidden_states.dtype)
 
     mod.forward = forward  # type: ignore[method-assign]

@@ -141,6 +141,11 @@ def main() -> None:
         bias="none",
     )
     model = get_peft_model(model, lora_cfg)
+    # The artifact-loaded base weights must NOT require grad (frozen, quantized);
+    # only the LoRA A/B matrices train. PEFT sets this, but enforce explicitly.
+    for n, p in model.named_parameters():
+        if "lora_" not in n:
+            p.requires_grad_(False)
     model.print_trainable_parameters()
     model.gradient_checkpointing_enable()
     model.enable_input_require_grads()
