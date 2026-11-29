@@ -78,6 +78,7 @@ def load_corpus(name: str, tokenizer, max_samples: int, seq_len: int) -> list[to
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="/tmp/inkling_probe_src")
+    ap.add_argument("--artifact", default="/tmp/v4_artifact/output")
     ap.add_argument("--out", default="/tmp/lora_out")
     ap.add_argument("--rank", type=int, default=16)
     ap.add_argument("--alpha", type=float, default=32.0)
@@ -92,22 +93,35 @@ def main() -> None:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    from transformers import AutoTokenizer
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from transformers import AutoConfig, AutoTokenizer
     from transformers.models.inkling2_loop.modeling_inkling2_loop import (
         Inkling2LoopForConditionalGeneration,
     )
     from peft import LoraConfig, get_peft_model, TaskType
+    import v4_artifact
 
-    log(f"loading tokenizer from {args.model}")
-    tok = AutoTokenizer.from_pretrained(args.model)
-
-    log("loading model (native modelopt NVFP4/MXFP8 quantization, frozen base)")
-    model = Inkling2LoopForConditionalGeneration.from_pretrained(
-        args.model,
-        dtype=torch.bfloat16,
-        device_map="auto" if torch.cuda.is_available() else None,
-        low_cpu_mem_usage=True,
-    )
+    artifact = args.artifact
+    log(f"building HF skeleton from {artifact} and installing the v4 compressed weights")
+    tok = AutoTokenizer.from_pretrained(artifact)
+    cfg = AutoConfig.from_pretrained(artifact)
+    with torch.device("meta"):
+        model = Inkling2LoopForConditionalGeneration._from_config(cfg, dtype=torch.bfloat16)
+    st = v4_artifact.load_dense_weights(model, artifact)
+    log(f"dense weights installed: {st}")
+    se = v4_artifact.install_expert_decoders(model, artifact)
+    log(f"expert decoders installed: {se}")
+    # load_dense_weights replaces meta params with real tensors in-place,
+    # so do NOT call to_empty() here (it would wipe them). Just cast dtype/device.
+    v4_artifact.materialize_expert_placeholders(model)
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    # The vision tower stays on meta (text-only training); move only the text
+    # stack + head so .to() never sees a meta tensor.
+    model.model.language_model = model.model.language_model.to(device=dev, dtype=torch.bfloat16)
+    model.lm_head = model.lm_head.to(device=dev, dtype=torch.bfloat16)
+    model.model.vision_tower = model.model.vision_tower.to_empty(device=dev)
+    v4_artifact.finalize_dtypes(model)
     n_layers = model.config.text_config.num_hidden_layers
     if args.layers == "all":
         layer_ids = list(range(n_layers))
@@ -117,7 +131,7 @@ def main() -> None:
 
     # PEFT target module *leaf* names.  PEFT matches by suffix, so use the
     # leaf `linear` / `gate_proj` of the projection wrappers.
-    target_leaves = ["linear", "gate_proj"]  # leaf names of the projection wrappers
+    target_leaves = ["linear"]  # q/k/v/o projections (engine LoRA slots)
     lora_cfg = LoraConfig(
         task_type=TaskType.CAUSAL_LM,
         r=args.rank,

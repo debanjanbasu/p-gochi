@@ -45,11 +45,19 @@ def ensure_source() -> Path:
 
 def setup_stack() -> None:
     import subprocess
-    log("installing/verifying the ML stack (transformers, peft, datasets)")
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--upgrade",
-                    "transformers>=5.24.0", "accelerate", "peft", "datasets",
-                    "safetensors", "huggingface_hub", "hf_xet", "packaging"],
+    log("installing the ML stack pinned to transformers 5.24.1 (has inkling2_loop)")
+    # Kaggle images ship a transformers that is either older than inkling2_loop
+    # or newer and moved it; pin exactly the version that has the module.
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q",
+                    "transformers==5.24.1", "accelerate", "peft", "datasets",
+                    "safetensors", "huggingface_hub", "packaging"],
                    check=True)
+    import transformers
+    log(f"transformers {transformers.__version__}")
+    from transformers.models.inkling2_loop.modeling_inkling2_loop import (  # noqa: F401
+        Inkling2LoopForConditionalGeneration,
+    )
+    log("inkling2_loop module present")
 
 
 def main() -> None:

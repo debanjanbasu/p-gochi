@@ -1,0 +1,545 @@
+"""Load the v4 hybrid artifact (zstd-compressed safetensors shards) into a
+transformers Inkling2Loop skeleton, without ever materializing the dense
+expert stack.
+
+Verified against the Rust engine (gochi-engine/src) and the compressor
+(kaggle/inkling-compress-v4):
+
+  * dense 2-D NVFP4 matrices: `W = fp4(codes) * e4m3(scale)[per 16 cols] * (amax/denom)`.
+    Confirmed: cos(artifact, source bf16) = 0.99575 on layers.0.attn.wq_du.
+  * experts: per-expert intN affine (group 64): `W = code*scale + bias`, codes
+    bit-packed LSB-first per row (same packing as quantize.enc_intn).
+  * w13 rows are INTERLEAVED gate/up: row 2j = gate[j], row 2j+1 = up[j]
+    (gochi-engine load_artifact.rs BankExperts::gate_up).  This matches HF's
+    `gate_up.chunk(2, dim=-1)` only if the HF weight is stored chunked; the
+    artifact stores interleaved rows, so the custom forward deinterleaves
+    by row parity, NOT by chunk.
+  * expert nonlinearity is Inkling2LoopSoftcappedSwiGLU:
+    `softcap(gate,4) * sigmoid(gate) * softcap(up,25)` — sigmoid sees the RAW
+    gate.  Reuses the HF module's own act_fn, so it cannot drift.
+  * HF expert forward signature is
+    `forward(hidden_states, top_k_index, top_k_weights)`; the custom forward
+    keeps that exact signature and only replaces the weight lookup.
+"""
+from __future__ import annotations
+
+import json
+import struct
+from pathlib import Path
+
+import torch
+import zstandard as zstd
+
+_FP4 = torch.tensor([
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+], dtype=torch.float32)
+
+
+def _e4m3_table() -> torch.Tensor:
+    t = torch.zeros(256, dtype=torch.float32)
+    for b in range(256):
+        s = -1.0 if b & 0x80 else 1.0
+        e = (b >> 3) & 0xF
+        m = b & 0x7
+        if e == 0:
+            v = s * (m / 8.0) * 2.0 ** -6
+        elif e == 0xF and m == 0x7:
+            v = float("nan")
+        else:
+            v = s * (1.0 + m / 8.0) * 2.0 ** (e - 7)
+        t[b] = v
+    return t
+
+
+_E4M3: torch.Tensor | None = None
+
+
+def e4m3_decode(x_u8: torch.Tensor) -> torch.Tensor:
+    global _E4M3
+    if _E4M3 is None:
+        _E4M3 = _e4m3_table()
+    return _E4M3[x_u8.long().cpu()]
+
+
+class ShardReader:
+    """Decompress one zstd safetensors shard once, then serve tensors as
+    zero-copy-ish views into the buffer."""
+
+    _DTYPES = {
+        "U8": torch.uint8, "I32": torch.int32, "F16": torch.float16,
+        "BF16": torch.bfloat16, "F32": torch.float32, "F8_E4M3": torch.uint8,
+        "I64": torch.int64, "BOOL": torch.bool,
+    }
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        dctx = zstd.ZstdDecompressor()
+        out = bytearray()
+        with open(self.path, "rb") as f:
+            with dctx.stream_reader(f) as r:
+                while True:
+                    chunk = r.read(1 << 24)
+                    if not chunk:
+                        break
+                    out += chunk
+        self.buf = bytes(out)
+        hlen = struct.unpack("<Q", self.buf[:8])[0]
+        self.header = json.loads(self.buf[8 : 8 + hlen])
+        self.header.pop("__metadata__", None)
+        self.data_off = 8 + hlen
+
+    def has(self, name: str) -> bool:
+        return name in self.header
+
+    def tensor(self, name: str) -> torch.Tensor:
+        e = self.header[name]
+        a, b = e["data_offsets"]
+        raw = self.buf[self.data_off + a : self.data_off + b]
+        dt = self._DTYPES[e["dtype"]]
+        t = torch.frombuffer(bytearray(raw), dtype=dt)
+        return t.reshape(e["shape"]).clone()
+
+
+def open_artifact(artifact_dir: str | Path) -> dict[str, ShardReader]:
+    artifact_dir = Path(artifact_dir)
+    index = json.loads((artifact_dir / "model.safetensors.index.json").read_text())
+    wm = index.get("weight_map", index)
+    out = {}
+    for shard in sorted(set(wm.values())):
+        p = artifact_dir / shard
+        if p.is_file():
+            out[shard] = ShardReader(p)
+    return out
+
+
+def decode_nvfp4_dense(codes_u8: torch.Tensor, scale_f8: torch.Tensor,
+                       amax: torch.Tensor | None, denom: torch.Tensor | None,
+                       rows: int, cols: int) -> torch.Tensor:
+    half = codes_u8.reshape(rows, -1)
+    lo = (half & 0x0F).long()
+    hi = (half >> 4).long()
+    codes = torch.stack([lo, hi], dim=-1).reshape(rows, cols)
+    vals = _FP4[codes]
+    sc = e4m3_decode(scale_f8.reshape(rows, -1).reshape(-1).to(torch.uint8)).reshape(rows, -1)
+    sc = sc.repeat_interleave(16, dim=1)[:, :cols]
+    w = vals * sc
+    if amax is not None and denom is not None:
+        scale = (amax.reshape(-1)[0] / denom.reshape(-1)[0].float().clamp_min(1e-12)).float()
+        w = w * scale
+    return w.to(torch.float32)
+
+
+def unpack_intn_rows(codes_u8: torch.Tensor, bits: int, rows: int, cols: int) -> torch.Tensor:
+    """Vectorized LSB-first bit unpack of a [rows, row_bytes] code buffer to
+    uint8 codes [rows, cols].  Same packing as quantize.enc_intn."""
+    row_bytes = codes_u8.shape[1]
+    b = codes_u8.reshape(rows, row_bytes).to(torch.int64)
+    # Build a per-byte bit matrix: bits[b, k] = (byte >> k) & 1
+    ks = torch.arange(8)
+    bitmat = ((b.unsqueeze(-1) >> ks) & 1)  # [rows, row_bytes, 8]
+    flat_bits = bitmat.reshape(rows, row_bytes * 8)  # bit index = byte*8 + k
+    idx = torch.arange(cols) * bits
+    byte0 = idx // 8
+    sh = idx % 8
+    v = torch.zeros(rows, cols, dtype=torch.int64)
+    for off in range(bits):
+        bit_pos = byte0 * 8 + sh + off
+        bit_pos = bit_pos.clamp(max=row_bytes * 8 - 1)
+        v |= flat_bits.gather(1, bit_pos.unsqueeze(0).expand(rows, cols)) << off
+    return (v & ((1 << bits) - 1)).to(torch.uint8)
+
+
+def decode_intn_expert(codes_u8: torch.Tensor, scale_f16: torch.Tensor,
+                       bias_f16: torch.Tensor, bits: int,
+                       rows: int, cols: int) -> torch.Tensor:
+    codes = unpack_intn_rows(codes_u8, bits, rows, cols).to(torch.float32)
+    groups = cols // 64
+    sc = scale_f16.reshape(rows, groups).to(torch.float32).repeat_interleave(64, dim=1)
+    bs = bias_f16.reshape(rows, groups).to(torch.float32).repeat_interleave(64, dim=1)
+    return codes * sc + bs
+
+
+def artifact_to_hf(name: str) -> str:
+    """Map an artifact tensor base name to the HF param path.
+
+    Covers dense NVFP4 matrices, the router, verbatim norms/convs/scales,
+    block-mix queries, embed/unembed.
+    """
+    n = name
+    if n.startswith("model.llm."):
+        n = "model.language_model." + n[len("model.llm."):]
+    # Do NOT blanket-replace ".attn." here: controllers.attn.* must stay
+    # distinct from self_attn.*.  Only replace the attention block ".attn.".
+    n = n.replace(".self_attn.", ".self_attn.")  # no-op guard
+    import re as _re1
+    n = _re1.sub(r"\.attn\.(?=(k_sconv|v_sconv|wo_ud|wq_du|wk_dv|wv_dv|gate_attn|wr_du|attn_sink_proj|q_l2_clip|rel_l2_clip|rel_logits_proj))", ".self_attn.", n)
+    mapping = {
+        ".wq_du.weight": ".q_proj.linear.weight",
+        ".wk_dv.weight": ".k_proj.linear.weight",
+        ".wv_dv.weight": ".v_proj.linear.weight",
+        ".wo_ud.weight": ".o_proj.linear.weight",
+        ".gate_attn.weight": ".o_proj.gate_proj.weight",
+        ".wr_du.weight": ".relative_position_bias.linear.weight",
+        ".attn_sink_proj.weight": ".sink_proj.weight",
+        ".q_l2_clip.scale": ".q_proj.norm.scale",
+        ".rel_l2_clip.scale": ".relative_position_bias.norm.scale",
+        ".rel_logits_proj.proj": ".relative_position_bias.proj",
+        ".k_sconv.weight": ".k_proj.sconv.conv1d.weight",
+        ".v_sconv.weight": ".v_proj.sconv.conv1d.weight",
+        ".attn_sconv.weight": ".post_attention_convolution.conv1d.weight",
+        ".mlp_sconv.weight": ".post_mlp_convolution.conv1d.weight",
+        ".attn_norm.weight": ".input_layernorm.weight",
+        ".mlp_norm.weight": ".post_attention_layernorm.weight",
+        ".mlp.gate.bias": ".mlp.gate.e_score_correction_bias",
+        ".q_input_norm.weight": ".self_attn.q_proj.norm.weight",
+        ".k_input_norm.weight": ".k_input_layernorm.weight",
+        ".q_input_norm.weight": ".q_input_layernorm.weight",
+        ".v_input_norm.weight": ".v_input_layernorm.weight",
+        ".mlp_input_norm.weight": ".mlp_input_layernorm.weight",
+        ".v_input_norm.weight": ".v_input_layernorm.weight",
+        ".mlp_input_norm.weight": ".mlp_input_layernorm.weight",
+    }
+    # message gates (core layers 6..17): controllers.<x>.* -> <x>_message_gate.*
+    import re as _re0
+    m = _re0.match(r"model\.language_model\.layers\.(\d+)\.controllers\.(attn|[qkv])\.(gain|forget|down)_weight(\.weight)?$", n)
+    if m:
+        layer, x, kind = m.group(1), m.group(2), m.group(3)
+        proj = {"gain": "message_gate_proj", "forget": "forget_gate_proj", "down": "down_proj"}[kind]
+        gate = "q_message_gate" if x == "attn" else f"{x}_message_gate"
+        return f"model.language_model.layers.{layer}.{gate}.{proj}.weight"
+    m = _re0.match(r"model\.language_model\.layers\.(\d+)\.controllers\.mlp\.(gain|forget|down)_weight(\.weight)?$", n)
+    if m:
+        layer, kind = m.group(1), m.group(2)
+        proj = {"gain": "message_gate_proj", "forget": "forget_gate_proj", "down": "down_proj"}[kind]
+        return f"model.language_model.layers.{layer}.mlp_message_gate.{proj}.weight"
+    # dynamic sconv weights (some layers): ...attn.k_sconv.weight_proj.weight / .static_w
+    m = _re0.match(r"model\.language_model\.layers\.(\d+)\.self_attn\.([kv])_sconv\.weight_proj(\.weight)?$", n)
+    if m:
+        layer, kv = m.group(1), m.group(2)
+        return f"model.language_model.layers.{layer}.self_attn.{kv}_proj.sconv.weight_proj.weight"
+    m = _re0.match(r"model\.language_model\.layers\.(\d+)\.self_attn\.([kv])_sconv\.static_w(\.weight)?$", n)
+    if m:
+        layer, kv = m.group(1), m.group(2)
+        return f"model.language_model.layers.{layer}.self_attn.{kv}_proj.sconv.static_weight"
+    m = _re0.match(r"model\.language_model\.layers\.(\d+)\.post_mlp_convolution\.weight_proj(\.weight)?$", n)
+    if m:
+        return f"model.language_model.layers.{m.group(1)}.post_mlp_convolution.weight_proj.weight"
+    m = _re0.match(r"model\.language_model\.layers\.(\d+)\.post_mlp_convolution\.static_w(\.weight)?$", n)
+    if m:
+        return f"model.language_model.layers.{m.group(1)}.post_mlp_convolution.static_weight"
+    for src, dst in mapping.items():
+        if n.endswith(src):
+            return n[: -len(src)] + dst
+    # dense NVFP4 matrix: artifact stores "<name>.weight.weight"
+    if n.endswith(".weight.weight"):
+        base = n[: -len(".weight")]  # drop one ".weight"
+        if base.endswith(".mlp.gate.weight"):
+            return base  # router weight is a raw parameter: ...mlp.gate.weight
+        if base.endswith(".embed") or base == "model.language_model.embed":
+            return "model.language_model.embed_tokens.weight"
+        if base.endswith(".embed.weight"):
+            return base.replace(".embed.weight", ".embed_tokens.weight")
+        if base.endswith(".unembed") or base.endswith(".unembed.weight"):
+            return "lm_head.weight"
+        return base + ".weight" if not base.endswith(".weight") else base
+    if n.endswith(".embed_norm.weight"):
+        return n.replace(".embed_norm.weight", ".embed_tokens.embed_norm.weight")
+    if n.endswith(".norm.weight"):
+        return n.replace("model.language_model.norm.weight", "model.language_model.norm.weight")
+    # block-mix queries: model.llm.attn_res.attn_queries.<i> ->
+    # model.language_model.layers.<i>.attention_input.query (i in 0..22) etc.
+    import re as _re
+    m = _re.match(r"model\.language_model\.attn_res\.(attn|mlp)_queries\.(\d+)$", n)
+    if m:
+        kind, idx = m.group(1), int(m.group(2))
+        mod = "attention_input" if kind == "attn" else "mlp_input"
+        # attn_queries.<i> are listed in order over the layers that HAVE an
+        # attention_input (layers 1..23); mlp_queries.<i> is layer i directly.
+        if kind == "attn":
+            layer = idx + 1
+        else:
+            layer = idx
+        return f"model.language_model.layers.{layer}.{mod}.query"
+    m = _re.match(r"model\.language_model\.attn_res\.output_query$", n)
+    if m:
+        return "model.language_model.final_input.query"
+    # middle_cycle_cross_pass_queries [24, 2304] are the per-layer loop
+    # queries; HF flattens them into message_input.query [12, 4, 2304] where
+    # 12 = loop layers (6..17) and 4 = (q, k, v, mlp).  The kv queries are the
+    # k/v slices; HF stores only the combined `query`.  We install the q slice
+    # into message_input.query and drop kv (HF recomputes kv from q? no —
+    # message_input has only `query`; the kv_queries artifact tensor maps to
+    # the same parameter's k/v slices, installed in load_dense_weights by
+    # reshape).
+    m = _re.match(r"model\.language_model\.middle_cycle_cross_pass_(kv_)?queries$", n)
+    if m:
+        return "model.language_model.message_input.query"
+    if n == "model.language_model.embed" or n.endswith(".embed.weight") or n.endswith(".embed"):
+        return "model.language_model.embed_tokens.weight"
+    if n.endswith(".unembed") or n.endswith(".unembed.weight"):
+        return "lm_head.weight"
+    return n
+
+
+def load_dense_weights(model: torch.nn.Module, artifact_dir: str | Path,
+                       include_prefix: str = "model.llm.") -> dict[str, int]:
+    """Dequantize every dense 2-D matrix of the text stack into the (meta)
+    model skeleton, one matrix at a time.  Experts are left for
+    install_expert_decoders."""
+    artifact_dir = Path(artifact_dir)
+    shards = open_artifact(artifact_dir)
+    index = json.loads((artifact_dir / "model.safetensors.index.json").read_text())
+    wm = index.get("weight_map", index)
+    stats = {"dense_installed": 0, "skipped": 0}
+    params = dict(model.named_parameters())
+    # NVFP4 dense matrices are stored as "<name>.weight.weight"; the logical
+    # matrix name is "<name>.weight" (strip exactly one ".weight").
+    dense_names = sorted({k[: -len(".weight")] for k in wm if k.endswith(".weight.weight")})
+    for name in dense_names:
+        if not name.startswith(include_prefix):
+            continue
+        hf = artifact_to_hf(name)
+        if hf not in params:
+            stats["skipped"] += 1
+            continue
+        # aux keys live next to the codes under the same "<name>.weight.*" prefix
+        codes_key = name + ".weight"
+        scale_key = name + ".weight_scale"
+        amax_key = name + ".weight_amax"
+        denom_key = name + ".weight_denom"
+        shard = shards[wm[codes_key]]
+        codes = shard.tensor(codes_key)
+        scale = shard.tensor(scale_key) if shard.has(scale_key) else None
+        amax = shard.tensor(amax_key) if shard.has(amax_key) else None
+        denom = shard.tensor(denom_key) if shard.has(denom_key) else None
+        rows, cols = codes.shape[0], codes.shape[1] * 2
+        w = decode_nvfp4_dense(codes, scale, amax, denom, rows, cols)
+        param = params[hf]
+        if param.is_meta:
+            new = torch.empty(param.shape, dtype=torch.float32)
+            parent_path, _, attr = hf.rpartition(".")
+            parent = model.get_submodule(parent_path) if parent_path else model
+            setattr(parent, attr, torch.nn.Parameter(new, requires_grad=False))
+            params = dict(model.named_parameters())
+            param = params[hf]
+        # lm_head is tied to a smaller vocab in HF (200058 vs the artifact's
+        # 201024 rows); copy the shared prefix and leave the rest zero.
+        if w.shape[0] > param.shape[0] and hf == "lm_head.weight":
+            param.data[: param.shape[0]].copy_(w[: param.shape[0]].to(param.dtype))
+        else:
+            param.data.copy_(w.to(param.dtype))
+        stats["dense_installed"] += 1
+    # verbatim tensors (norms, biases, scales, convs) stored raw
+    buffers = dict(model.named_buffers())
+    for name, shard_name in wm.items():
+        # skip NVFP4 dense payload keys: "<m>.weight.weight" and its aux tensors
+        if name.endswith(".weight.weight") or name.endswith(".weight.weight_scale") \
+           or name.endswith(".weight.weight_amax") or name.endswith(".weight.weight_denom"):
+            continue
+        # dynamic-sconv weight_proj payloads are NVFP4 too: "<m>.weight" + "<m>_scale".
+        if name.endswith(".weight") and (name + "_scale") in wm:
+            base = name  # e.g. model.llm.layers.11.attn.k_sconv.weight_proj.weight
+            shard = shards[wm[name]]
+            codes = shard.tensor(name)
+            scale = shard.tensor(name + "_scale")
+            amax = shard.tensor(name + "_amax") if (name + "_amax") in wm and shard.has(name + "_amax") else None
+            denom = shard.tensor(name + "_denom") if (name + "_denom") in wm and shard.has(name + "_denom") else None
+            rows, cols = codes.shape[0], codes.shape[1] * 2
+            w = decode_nvfp4_dense(codes, scale, amax, denom, rows, cols)
+            hf = artifact_to_hf(base)
+            params = dict(model.named_parameters())
+            if hf not in params:
+                stats["skipped"] += 1
+                continue
+            param = params[hf]
+            if param.is_meta:
+                new = torch.empty(param.shape, dtype=torch.float32)
+                parent_path, _, attr = hf.rpartition(".")
+                parent = model.get_submodule(parent_path) if parent_path else model
+                setattr(parent, attr, torch.nn.Parameter(new, requires_grad=False))
+                param = dict(model.named_parameters())[hf]
+            param.data.copy_(w.to(param.dtype))
+            stats["dense_installed"] += 1
+            continue
+        if "middle_cycle_cross_pass" in name:
+            continue  # installed jointly in install_message_input
+        if not name.startswith(include_prefix):
+            continue
+        if ".attn_res." in name or "queries" in name or "cross_pass" in name:
+            pass  # handled below via artifact_to_hf
+        hf = artifact_to_hf(name)
+        shard = shards[shard_name]
+        t = shard.tensor(name)
+        target = None
+        if hf in params:
+            target = params[hf]
+        elif hf in buffers:
+            target = buffers[hf]
+        if target is None:
+            stats["skipped"] += 1
+            continue
+        is_meta = getattr(target, "is_meta", False)
+        if is_meta:
+            new = torch.empty(target.shape, dtype=torch.float32)
+            parent_path, _, attr = hf.rpartition(".")
+            parent = model.get_submodule(parent_path) if parent_path else model
+            if hf in buffers:
+                parent.register_buffer(attr, new)
+            else:
+                setattr(parent, attr, torch.nn.Parameter(new, requires_grad=False))
+            params = dict(model.named_parameters())
+            buffers = dict(model.named_buffers())
+            target = params[hf] if hf in params else (buffers[hf] if hf in buffers else None)
+        if t.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.int64):
+            target.data = t.to(target.dtype).clone()
+            stats["dense_installed"] += 1
+        else:
+            stats["skipped"] += 1
+    install_message_input(model, artifact_dir)
+    return stats
+
+
+class ExpertCodecs:
+    def __init__(self, shard: ShardReader, bank: str, n_experts: int):
+        self.shard = shard
+        self.bank = bank
+        self.n = n_experts
+        self.codecs = shard.tensor(bank + ".expert_codecs").numpy().tolist()
+
+    def decode(self, e: int, rows: int, cols: int) -> torch.Tensor:
+        bits = int(self.codecs[e])
+        codes = self.shard.tensor(f"{self.bank}.expert{e:04d}.codes")
+        scale = self.shard.tensor(f"{self.bank}.expert{e:04d}.scale")
+        bias = self.shard.tensor(f"{self.bank}.expert{e:04d}.bias")
+        return decode_intn_expert(codes, scale, bias, bits, rows, cols)
+
+
+def install_expert_decoders(model: torch.nn.Module, artifact_dir: str | Path) -> dict:
+    """Patch every HF Inkling2LoopExperts module's forward to decode routed
+    experts on demand from the v4 packed codes.
+
+    Keeps the HF signature forward(hidden_states, top_k_index, top_k_weights)
+    and the HF module's own act_fn (softcapped SwiGLU), so the nonlinearity
+    cannot drift from the reference.  w13 rows are deinterleaved by parity
+    (gate = rows 0,2,4..., up = rows 1,3,5...), matching the engine.
+    """
+    artifact_dir = Path(artifact_dir)
+    shards = open_artifact(artifact_dir)
+    index = json.loads((artifact_dir / "model.safetensors.index.json").read_text())
+    wm = index.get("weight_map", index)
+    stats = {"experts_patched": 0}
+    for layer in range(10_000):
+        bank = f"model.llm.layers.{layer}.mlp.experts.w13_weight"
+        if bank + ".expert_codecs" not in wm:
+            break
+        # w13 and w2 live in different shards; pick each bank's own shard.
+        bank2 = bank.replace("w13", "w2")
+        shard13 = shards[wm[bank + ".expert_codecs"]]
+        shard2 = shards[wm[bank2 + ".expert_codecs"]]
+        w13 = ExpertCodecs(shard13, bank, 128)
+        w2 = ExpertCodecs(shard2, bank2, 128)
+        hf_layer = f"model.language_model.layers.{layer}.mlp.experts"
+        try:
+            mod = model.get_submodule(hf_layer)
+        except AttributeError:
+            break
+        _patch_experts_module(mod, w13, w2)
+        stats["experts_patched"] += 1
+    return stats
+
+
+def _patch_experts_module(mod, w13: ExpertCodecs, w2: ExpertCodecs) -> None:
+    import torch.nn.functional as F
+
+    act_fn = mod.act_fn  # Inkling2LoopSoftcappedSwiGLU
+    hidden = mod.hidden_dim
+    inter = mod.intermediate_dim
+    n_exp = mod.num_experts
+    cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def get_w(e: int):
+        if e not in cache:
+            m13 = w13.decode(e, 2 * inter, hidden)      # [2*inter, hidden], interleaved rows
+            gate_w = m13[0::2]                            # [inter, hidden]
+            up_w = m13[1::2]                              # [inter, hidden]
+            down_w = w2.decode(e, hidden, inter)          # [hidden, inter]
+            cache[e] = (gate_w, up_w, down_w)
+            if len(cache) > 64:
+                cache.clear()
+        return cache[e]
+
+    def forward(hidden_states: torch.Tensor, top_k_index: torch.Tensor,
+                top_k_weights: torch.Tensor) -> torch.Tensor:
+        final = torch.zeros_like(hidden_states, dtype=torch.float32)
+        # top_k_index: [T, K], top_k_weights: [T, K]
+        T, K = top_k_index.shape
+        for t in range(T):
+            x = hidden_states[t].float()  # [H]
+            for k in range(K):
+                e = int(top_k_index[t, k])
+                if e >= n_exp:
+                    continue
+                w = float(top_k_weights[t, k])
+                gate_w, up_w, down_w = get_w(e)
+                gate = x @ gate_w.T
+                up = x @ up_w.T
+                act = act_fn(gate, up)  # [inter] softcapped swiglu, fp32
+                y = act @ down_w.T      # [hidden]
+                final[t] += w * y
+        return final.to(hidden_states.dtype)
+
+    mod.forward = forward  # type: ignore[method-assign]
+
+
+def install_message_input(model: torch.nn.Module, artifact_dir: str | Path) -> None:
+    """HF message_input.query is [n_loop, 4, hidden] = (q, k, v, mlp) per loop
+    layer.  The artifact stores them as two [2*n_loop, hidden] tensors:
+    cross_pass_queries (Q at even rows, MLP at odd) and cross_pass_kv_queries
+    (K even, V odd) — same layout as gochi-engine load_artifact.rs."""
+    import numpy as _np
+    artifact_dir = Path(artifact_dir)
+    shards = open_artifact(artifact_dir)
+    index = json.loads((artifact_dir / "model.safetensors.index.json").read_text())
+    wm = index.get("weight_map", index)
+    q_key = "model.llm.middle_cycle_cross_pass_queries"
+    kv_key = "model.llm.middle_cycle_cross_pass_kv_queries"
+    q = shards[wm[q_key]].tensor(q_key).to(torch.float32)
+    kv = shards[wm[kv_key]].tensor(kv_key).to(torch.float32)
+    n_loop = q.shape[0] // 2
+    out = torch.zeros(n_loop, 4, q.shape[1], dtype=torch.float32)
+    out[:, 0] = q[0::2]    # Q
+    out[:, 3] = q[1::2]    # MLP
+    out[:, 1] = kv[0::2]   # K
+    out[:, 2] = kv[1::2]   # V
+    params = dict(model.named_parameters())
+    p = params["model.language_model.message_input.query"]
+    if p.is_meta:
+        new = torch.empty(p.shape, dtype=torch.float32)
+        parent = model.get_submodule("model.language_model.message_input")
+        parent.query = torch.nn.Parameter(new, requires_grad=False)
+        p = dict(model.named_parameters())["model.language_model.message_input.query"]
+    p.data.copy_(out.to(p.dtype))
+
+
+def finalize_dtypes(model: torch.nn.Module) -> None:
+    """HF declares router weights and message-gate projections float32 and
+    runs routing/gates in fp32; restore that after any whole-model bf16 cast."""
+    for n, p in model.named_parameters():
+        if n.endswith(".mlp.gate.weight") or "_message_gate." in n:
+            p.data = p.data.float()
+    for n, b in model.named_buffers():
+        if n.endswith(".mlp.gate.e_score_correction_bias"):
+            b.data = b.data.float()
+
+
+def materialize_expert_placeholders(model: torch.nn.Module) -> None:
+    """The HF expert weight params (gate_up_proj/down_proj, [E,out,in]) stay on
+    meta because the custom forward never reads them. Materialize them as zeros
+    so a later model.to(device) does not fail on meta tensors."""
+    for n, p in model.named_parameters():
+        if p.is_meta and ".mlp.experts." in n:
+            new = torch.zeros(p.shape, dtype=torch.float32)
+            parent_path, _, attr = n.rpartition(".")
+            parent = model.get_submodule(parent_path)
+            setattr(parent, attr, torch.nn.Parameter(new, requires_grad=False))
