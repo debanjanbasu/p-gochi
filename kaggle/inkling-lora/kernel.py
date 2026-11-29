@@ -85,6 +85,7 @@ def load_corpus(name: str, tokenizer, max_samples: int, seq_len: int) -> list[to
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="/tmp/inkling_probe_src")
+    ap.add_argument("--artifact", default="/tmp/v4_artifact/output")
     ap.add_argument("--out", default="/tmp/lora_out")
     ap.add_argument("--rank", type=int, default=16)
     ap.add_argument("--alpha", type=float, default=32.0)
@@ -99,22 +100,42 @@ def main() -> None:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    from transformers import AutoTokenizer
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from transformers import AutoConfig, AutoTokenizer
     from transformers.models.inkling2_loop.modeling_inkling2_loop import (
         Inkling2LoopForConditionalGeneration,
     )
     from peft import LoraConfig, get_peft_model, TaskType
+    import v4_artifact
 
-    log(f"loading tokenizer from {args.model}")
-    tok = AutoTokenizer.from_pretrained(args.model)
-
-    log("loading model (native modelopt NVFP4/MXFP8 quantization, frozen base)")
-    model = Inkling2LoopForConditionalGeneration.from_pretrained(
-        args.model,
-        dtype=torch.bfloat16,
-        device_map="auto" if torch.cuda.is_available() else None,
-        low_cpu_mem_usage=True,
-    )
+    artifact = args.artifact
+    log(f"building HF skeleton from {artifact} and installing the v4 compressed weights")
+    tok = AutoTokenizer.from_pretrained(artifact)
+    cfg = AutoConfig.from_pretrained(artifact)
+    with torch.device("meta"):
+        model = Inkling2LoopForConditionalGeneration._from_config(cfg, dtype=torch.bfloat16)
+    st = v4_artifact.load_dense_weights(model, artifact)
+    log(f"dense weights installed: {st}")
+    se = v4_artifact.install_expert_decoders(model, artifact)
+    log(f"expert decoders installed: {se}")
+    # load_dense_weights replaces meta params with real tensors in-place,
+    # so do NOT call to_empty() here (it would wipe them). Just cast dtype/device.
+    v4_artifact.materialize_expert_placeholders(model)
+    # Best available accelerator: CUDA (Kaggle T4/A100) > MPS (Apple Silicon) > CPU.
+    if torch.cuda.is_available():
+        dev = "cuda"
+    elif torch.backends.mps.is_available():
+        dev = "mps"
+    else:
+        dev = "cpu"
+    log(f"training device: {dev}")
+    # The vision tower stays on meta (text-only training); move only the text
+    # stack + head so .to() never sees a meta tensor.
+    model.model.language_model = model.model.language_model.to(device=dev, dtype=torch.bfloat16)
+    model.lm_head = model.lm_head.to(device=dev, dtype=torch.bfloat16)
+    model.model.vision_tower = model.model.vision_tower.to_empty(device=dev)
+    v4_artifact.finalize_dtypes(model)
     n_layers = model.config.text_config.num_hidden_layers
     if args.layers == "all":
         layer_ids = list(range(n_layers))
@@ -124,7 +145,7 @@ def main() -> None:
 
     # PEFT target module *leaf* names.  PEFT matches by suffix, so use the
     # leaf `linear` / `gate_proj` of the projection wrappers.
-    target_leaves = ["linear", "gate_proj"]  # leaf names of the projection wrappers
+    target_leaves = ["linear"]  # q/k/v/o projections (engine LoRA slots)
     lora_cfg = LoraConfig(
         task_type=TaskType.CAUSAL_LM,
         r=args.rank,
@@ -134,6 +155,11 @@ def main() -> None:
         bias="none",
     )
     model = get_peft_model(model, lora_cfg)
+    # The artifact-loaded base weights must NOT require grad (frozen, quantized);
+    # only the LoRA A/B matrices train. PEFT sets this, but enforce explicitly.
+    for n, p in model.named_parameters():
+        if "lora_" not in n:
+            p.requires_grad_(False)
     model.print_trainable_parameters()
     model.gradient_checkpointing_enable()
     model.enable_input_require_grads()
@@ -232,22 +258,21 @@ if __name__ == "__main__":
     main()
 
 # ---- inlined kernel_driver.py ----
-"""Kaggle kernel: train a system-1 LoRA adapter on the compressed
-Inkling-2-Mini (v4) model and emit it in the gochi-lora-v1 format.
+"""Kaggle kernel (2x T4): train a system-1 LoRA adapter on the **compressed**
+Inkling-2-Mini v4 artifact and emit it in the gochi-lora-v1 format.
 
-Runs on 2x T4 (32 GB VRAM).  The base model is loaded from the HuggingFace
-source checkpoint with its native modelopt NVFP4/MXFP8 quantization, frozen.
-PEFT adds rank-r LoRA to the dense attention projections of every layer;
-only those train.  The MoE experts are never dequantized into a dense stack,
-so the base stays in its quantized form throughout.
+The base model is built from the published v4 dataset
+(/kaggle/input/littlebit2-inkling2mini-v4) via v4_artifact.py: HF meta skeleton
++ dequantized dense NVFP4 weights + on-demand intN expert decoders.  The HF
+source checkpoint is never downloaded or loaded, so the modelopt-quantization
+backprop problem does not apply.  LoRA (rank r, alpha) is attached to the
+attention projection `linear` modules; only those train.
 
-Outputs (written to /kaggle/working/output):
-  adapter.json         gochi-lora-v1 manifest
-  adapter.safetensors  F32 lora_a / lora_b factors
-  train_log.json       loss curve + config
+GPU: the text stack + lm_head move to cuda (device_map balance across 2 T4s);
+the vision tower stays on meta (text-only).  Experts decode on the fly on GPU.
 
-The trainer logic lives in train_lora.py (inlined into kernel.py by
-build_kernel.py, same as the other kernels in this repo).
+Outputs to /kaggle/working/output:
+  adapter.json, adapter.safetensors, train_log.json
 """
 
 import json
@@ -258,51 +283,40 @@ from pathlib import Path
 
 WORK = Path("/kaggle/working")
 OUT = WORK / "output"
-SRC = os.environ.get("LB_SRC", "/tmp/inkling_src")
+# Kaggle mounts dataset_sources under /kaggle/input/<slug>
+ARTIFACT = Path(os.environ.get(
+    "LB_ARTIFACT",
+    "/kaggle/input/littlebit2-inkling2mini-v4",
+))
 
 
 def log(m: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True)
 
 
-def ensure_source() -> Path:
-    """Download the HF source checkpoint if not already present."""
-    p = Path(SRC)
-    if (p / "config.json").is_file():
-        return p
-    from huggingface_hub import snapshot_download
-    log(f"downloading thinkingmachines/Inkling-2-Mini to {p}")
-    snapshot_download("thinkingmachines/Inkling-2-Mini", local_dir=str(p))
-    return p
-
-
 def setup_stack() -> None:
     import subprocess
-    log("installing the ML stack pinned to transformers 5.24.1 (has inkling2_loop)")
-    # Kaggle images ship a transformers that is either older than inkling2_loop
-    # or newer and moved it; pin exactly the version that has the module.
+    log("installing the ML stack")
     subprocess.run([sys.executable, "-m", "pip", "install", "-q",
                     "transformers==5.24.1", "accelerate", "peft", "datasets",
-                    "safetensors", "huggingface_hub", "packaging"],
+                    "safetensors", "huggingface_hub", "packaging", "zstandard"],
                    check=True)
-    import transformers
-    log(f"transformers {transformers.__version__}")
-    from transformers.models.inkling2_loop.modeling_inkling2_loop import (  # noqa: F401
-        Inkling2LoopForConditionalGeneration,
-    )
-    log("inkling2_loop module present")
+    import torch
+    log(f"torch {torch.__version__} cuda={torch.cuda.is_available()} "
+        f"devices={torch.cuda.device_count()}")
 
 
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     setup_stack()
-    src = ensure_source()
-    log(f"source at {src}")
+    if not (ARTIFACT / "config.json").is_file():
+        raise SystemExit(f"v4 artifact not found at {ARTIFACT}")
+    log(f"v4 artifact at {ARTIFACT}")
 
-    import train_lora  # inlined module
+    import train_lora  # inlined module (same directory)
     sys.argv = [
         "train_lora.py",
-        "--model", str(src),
+        "--artifact", str(ARTIFACT),
         "--out", str(OUT),
         "--rank", os.environ.get("LB_RANK", "16"),
         "--alpha", os.environ.get("LB_ALPHA", "32"),
@@ -313,7 +327,7 @@ def main() -> None:
         "--max-samples", os.environ.get("LB_SAMPLES", "128"),
         "--layers", os.environ.get("LB_LAYERS", "all"),
     ]
-    log(f"training with args: {' '.join(sys.argv[1:])}")
+    log(f"training: {' '.join(sys.argv[1:])}")
     train_lora.main()
 
     log("done")

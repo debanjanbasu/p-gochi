@@ -115,7 +115,14 @@ def main() -> None:
     # load_dense_weights replaces meta params with real tensors in-place,
     # so do NOT call to_empty() here (it would wipe them). Just cast dtype/device.
     v4_artifact.materialize_expert_placeholders(model)
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    # Best available accelerator: CUDA (Kaggle T4/A100) > MPS (Apple Silicon) > CPU.
+    if torch.cuda.is_available():
+        dev = "cuda"
+    elif torch.backends.mps.is_available():
+        dev = "mps"
+    else:
+        dev = "cpu"
+    log(f"training device: {dev}")
     # The vision tower stays on meta (text-only training); move only the text
     # stack + head so .to() never sees a meta tensor.
     model.model.language_model = model.model.language_model.to(device=dev, dtype=torch.bfloat16)
