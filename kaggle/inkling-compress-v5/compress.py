@@ -263,7 +263,8 @@ def main() -> None:
     from safetensors.torch import save_file
 
     from quantize import enc_intn, dec_intn, cosine
-    from inkling_dequant import decode_mxfp8_experts, decode_nvfp4_experts, expert_tensor_kind
+    from inkling_dequant import (decode_mxfp8_experts, decode_nvfp4_expert,
+                                 expert_tensor_kind)
     from nvfp4 import encode_nvfp4
     from residual import encode_residual
 
@@ -513,11 +514,26 @@ def main() -> None:
                         src_s = f.get_tensor(sname)
                         src_a = f.get_tensor(aname)
                         denom = float(f.get_tensor(dname).reshape(-1)[0])
-                        decoded = decode_nvfp4_experts(src_w, src_s, src_a, denom)
+                        # Decode ONE expert at a time.  Decoding the whole
+                        # bank costs a ~13 GB peak (2.7 GB result + 5.4 GB
+                        # lo/hi/stack intermediates) on a 13 GB Kaggle T4,
+                        # which swaps or OOMs; per-expert peaks at ~21 MB.
+                        # Each expert is independent, so results are identical.
+                        out_f, in_f = src_w.shape[1], src_w.shape[2] * 2
                         shard_state[f"{name}.denom"] = torch.tensor([denom], dtype=torch.float32)
+
+                        def decode_expert(eidx: int) -> torch.Tensor:
+                            return decode_nvfp4_expert(src_w[eidx], src_s[eidx],
+                                                      src_a[eidx], denom)
                     else:
-                        decoded = decode_mxfp8_experts(f.get_tensor(name), f.get_tensor(sname))
-                    out_f, in_f = decoded.shape[1], decoded.shape[2]
+                        src_w = f.get_tensor(name)
+                        src_s = f.get_tensor(sname)
+                        out_f, in_f = src_w.shape[1], src_w.shape[2]
+                        shard_state[f"{name}.denom"] = torch.tensor([0.0], dtype=torch.float32)
+
+                        def decode_expert(eidx: int) -> torch.Tensor:
+                            return decode_mxfp8_experts(
+                                src_w[eidx:eidx + 1], src_s[eidx:eidx + 1])[0]
                     meta["expert_shape"] = [out_f, in_f]
                     meta["bits"] = bits
                     meta["group"] = group
@@ -536,7 +552,7 @@ def main() -> None:
                     hist = defaultdict(int)
                     code_shard_bytes: list[bytes] = []
                     for eidx in range(n_exp):
-                        w = decoded[eidx].to(torch.float32)
+                        w = decode_expert(eidx).to(torch.float32)
                         parts = enc_intn(w, bits, group, layout=args.code_layout)
                         q = dec_intn(parts, out_f, in_f, layout=args.code_layout)
                         cos = cosine(w, q)
@@ -572,7 +588,6 @@ def main() -> None:
                     manifest["totals"]["n_expert_tensors"] += 1
                     manifest["totals"]["n_expert_slices"] += n_exp
                     manifest["totals"]["cos_min"] = min(manifest["totals"]["cos_min"], meta["cos_min"])
-                    del decoded
                     log(f"  {name}: codecs={dict(hist)} cos_min={meta['cos_min']:.4f} "
                         f"cos_mean={meta['cos_mean']:.4f}")
 
