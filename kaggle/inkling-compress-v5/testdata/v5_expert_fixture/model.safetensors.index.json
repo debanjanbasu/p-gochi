@@ -1,0 +1,13 @@
+{
+  "metadata": {
+    "total_size": 1089
+  },
+  "weight_map": {
+    "model.llm.layers.0.mlp.experts.w13_weight.expert0000.codes": "hybrid-00001.safetensors",
+    "model.llm.layers.0.mlp.experts.w13_weight.expert0000.scale": "hybrid-00001.safetensors",
+    "model.llm.layers.0.mlp.experts.w13_weight.expert0000.bias": "hybrid-00001.safetensors",
+    "model.llm.layers.0.mlp.experts.w13_weight.expert_codecs": "hybrid-00001.safetensors",
+    "model.llm.layers.0.mlp.experts.w13_weight.orig_shape": "hybrid-00001.safetensors",
+    "model.llm.layers.0.mlp.experts.w13_weight.expert_meta": "hybrid-00001.safetensors"
+  }
+}

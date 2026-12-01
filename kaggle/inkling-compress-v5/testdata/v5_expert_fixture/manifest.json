@@ -1,0 +1,16 @@
+{
+  "source_model": "thinkingmachines/Inkling-2-Mini",
+  "strategy": "v5 fixture",
+  "tensors": {
+    "model.llm.layers.0.mlp.experts.w13_weight": {
+      "kind": "intn_experts",
+      "shape": [
+        1,
+        4,
+        256
+      ],
+      "bytes_after": 1089
+    }
+  },
+  "totals": {}
+}
