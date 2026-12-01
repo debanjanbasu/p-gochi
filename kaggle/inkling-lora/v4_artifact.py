@@ -24,6 +24,7 @@ Verified against the Rust engine (gochi-engine/src) and the compressor
 from __future__ import annotations
 
 import json
+import os
 import struct
 from pathlib import Path
 
@@ -72,20 +73,33 @@ class ShardReader:
         "I64": torch.int64, "BOOL": torch.bool,
     }
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, cache_dir: str | Path | None = None):
         self.path = Path(path)
-        dctx = zstd.ZstdDecompressor()
-        out = bytearray()
-        with open(self.path, "rb") as f:
-            with dctx.stream_reader(f) as r:
-                while True:
-                    chunk = r.read(1 << 24)
-                    if not chunk:
-                        break
-                    out += chunk
-        self.buf = bytes(out)
-        hlen = struct.unpack("<Q", self.buf[:8])[0]
-        self.header = json.loads(self.buf[8 : 8 + hlen])
+        # Decompress to a cache file (mmap'd) instead of holding the whole
+        # shard in RAM: shards are up to ~4 GB uncompressed and we have ~30 GB.
+        import tempfile
+        if cache_dir is None:
+            cache_dir = Path(tempfile.gettempdir()) / "lb_v4_shards"
+        cache_dir = Path(cache_dir)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cached = cache_dir / (self.path.name + ".raw")
+        if not cached.is_file() or cached.stat().st_size == 0:
+            dctx = zstd.ZstdDecompressor()
+            with open(self.path, "rb") as f, open(str(cached) + ".tmp", "wb") as w:
+                with dctx.stream_reader(f) as r:
+                    while True:
+                        chunk = r.read(1 << 24)
+                        if not chunk:
+                            break
+                        w.write(chunk)
+            os.replace(str(cached) + ".tmp", str(cached))
+        import mmap
+        f = open(str(cached), "rb")
+        self._file = f
+        self.map = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        self.buf = self.map  # memoryview-like
+        hlen = struct.unpack("<Q", bytes(self.buf[:8]))[0]
+        self.header = json.loads(bytes(self.buf[8 : 8 + hlen]))
         self.header.pop("__metadata__", None)
         self.data_off = 8 + hlen
 
@@ -95,7 +109,7 @@ class ShardReader:
     def tensor(self, name: str) -> torch.Tensor:
         e = self.header[name]
         a, b = e["data_offsets"]
-        raw = self.buf[self.data_off + a : self.data_off + b]
+        raw = bytes(self.buf[self.data_off + a : self.data_off + b])
         dt = self._DTYPES[e["dtype"]]
         t = torch.frombuffer(bytearray(raw), dtype=dt)
         return t.reshape(e["shape"]).clone()
@@ -135,14 +149,15 @@ def unpack_intn_rows(codes_u8: torch.Tensor, bits: int, rows: int, cols: int) ->
     uint8 codes [rows, cols].  Same packing as quantize.enc_intn."""
     row_bytes = codes_u8.shape[1]
     b = codes_u8.reshape(rows, row_bytes).to(torch.int64)
+    dev = b.device
     # Build a per-byte bit matrix: bits[b, k] = (byte >> k) & 1
-    ks = torch.arange(8)
+    ks = torch.arange(8, device=dev)
     bitmat = ((b.unsqueeze(-1) >> ks) & 1)  # [rows, row_bytes, 8]
     flat_bits = bitmat.reshape(rows, row_bytes * 8)  # bit index = byte*8 + k
-    idx = torch.arange(cols) * bits
+    idx = torch.arange(cols, device=dev) * bits
     byte0 = idx // 8
     sh = idx % 8
-    v = torch.zeros(rows, cols, dtype=torch.int64)
+    v = torch.zeros(rows, cols, dtype=torch.int64, device=dev)
     for off in range(bits):
         bit_pos = byte0 * 8 + sh + off
         bit_pos = bit_pos.clamp(max=row_bytes * 8 - 1)
@@ -152,11 +167,26 @@ def unpack_intn_rows(codes_u8: torch.Tensor, bits: int, rows: int, cols: int) ->
 
 def decode_intn_expert(codes_u8: torch.Tensor, scale_f16: torch.Tensor,
                        bias_f16: torch.Tensor, bits: int,
-                       rows: int, cols: int) -> torch.Tensor:
-    codes = unpack_intn_rows(codes_u8, bits, rows, cols).to(torch.float32)
-    groups = cols // 64
-    sc = scale_f16.reshape(rows, groups).to(torch.float32).repeat_interleave(64, dim=1)
-    bs = bias_f16.reshape(rows, groups).to(torch.float32).repeat_interleave(64, dim=1)
+                       rows: int, cols: int,
+                       layout: str = "packed") -> torch.Tensor:
+    """Decode an affine intN expert matrix.
+
+    `layout='packed'` is the v4 layout (LSB-first bit-packed, group 64).
+    `layout='byte'` is the v5 layout (one code per byte, group 128).  The
+    two decode to IDENTICAL values for the same logical codes; only the
+    stored bytes differ.
+    """
+    if layout == "byte":
+        codes = codes_u8.reshape(rows, cols).to(torch.float32)
+        group = 128
+    elif layout == "packed":
+        codes = unpack_intn_rows(codes_u8, bits, rows, cols).to(torch.float32)
+        group = 64
+    else:
+        raise ValueError(f"unknown intN layout {layout!r}")
+    groups = cols // group
+    sc = scale_f16.reshape(rows, groups).to(torch.float32).repeat_interleave(group, dim=1)
+    bs = bias_f16.reshape(rows, groups).to(torch.float32).repeat_interleave(group, dim=1)
     return codes * sc + bs
 
 
@@ -283,7 +313,7 @@ def artifact_to_hf(name: str) -> str:
 
 
 def load_dense_weights(model: torch.nn.Module, artifact_dir: str | Path,
-                       include_prefix: str = "model.llm.") -> dict[str, int]:
+                       include_prefix: str = "model.llm.", device=None) -> dict[str, int]:
     """Dequantize every dense 2-D matrix of the text stack into the (meta)
     model skeleton, one matrix at a time.  Experts are left for
     install_expert_decoders."""
@@ -325,10 +355,13 @@ def load_dense_weights(model: torch.nn.Module, artifact_dir: str | Path,
             param = params[hf]
         # lm_head is tied to a smaller vocab in HF (200058 vs the artifact's
         # 201024 rows); copy the shared prefix and leave the rest zero.
+        dst = param.dtype
         if w.shape[0] > param.shape[0] and hf == "lm_head.weight":
-            param.data[: param.shape[0]].copy_(w[: param.shape[0]].to(param.dtype))
+            w = w[: param.shape[0]]
+        if device is not None:
+            param.data = w.to(device=device, dtype=dst).clone()
         else:
-            param.data.copy_(w.to(param.dtype))
+            param.data.copy_(w.to(dst))
         stats["dense_installed"] += 1
     # verbatim tensors (norms, biases, scales, convs) stored raw
     buffers = dict(model.named_buffers())
@@ -406,13 +439,34 @@ class ExpertCodecs:
         self.bank = bank
         self.n = n_experts
         self.codecs = shard.tensor(bank + ".expert_codecs").numpy().tolist()
+        # v5 stores `<bank>.expert_meta` = [layout id, group size]; v4 and
+        # earlier have no such tensor and are packed/group-64.
+        self.layout = "packed"
+        try:
+            meta = shard.tensor(bank + ".expert_meta").numpy().reshape(-1).tolist()
+        except Exception:
+            meta = []
+        if len(meta) >= 1:
+            if int(meta[0]) == 1:
+                self.layout = "byte"
+            elif int(meta[0]) != 0:
+                raise ValueError(f"{bank}: unknown intN code layout {meta[0]}")
 
-    def decode(self, e: int, rows: int, cols: int) -> torch.Tensor:
+    def decode(self, e: int, rows: int, cols: int, device=None) -> torch.Tensor:
         bits = int(self.codecs[e])
         codes = self.shard.tensor(f"{self.bank}.expert{e:04d}.codes")
         scale = self.shard.tensor(f"{self.bank}.expert{e:04d}.scale")
         bias = self.shard.tensor(f"{self.bank}.expert{e:04d}.bias")
-        return decode_intn_expert(codes, scale, bias, bits, rows, cols)
+        if device is not None and device != "cpu":
+            # Upload the tiny payload and decode on the GPU: ~100x faster than
+            # the CPU bit-unpack.
+            codes = codes.to(device, non_blocking=True)
+            scale = scale.to(device, non_blocking=True)
+            bias = bias.to(device, non_blocking=True)
+            w = decode_intn_expert(codes, scale, bias, bits, rows, cols, self.layout)
+            return w.to(torch.bfloat16)
+        w = decode_intn_expert(codes, scale, bias, bits, rows, cols, self.layout)
+        return w.to(device) if device is not None else w
 
 
 def install_expert_decoders(model: torch.nn.Module, artifact_dir: str | Path) -> dict:
@@ -461,40 +515,55 @@ def _patch_experts_module(mod, w13: "ExpertCodecs", w2: "ExpertCodecs") -> None:
     hidden = mod.hidden_dim
     inter = mod.intermediate_dim
     n_exp = mod.num_experts
+    # LRU of decoded experts, resident on the compute device in bf16.  Each
+    # expert is 3 * inter * hidden * 2 bytes ≈ 96 MB, so 4 slots ≈ 384 MB per
+    # layer module; across 12 layers/GPU ≈ 4.6 GB — fits a 16 GB T4 alongside
+    # ~2.6 GB dense + activations.  Decode happens on the compute device:
+    # bit-unpack on GPU is ~100x faster than CPU.
     cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    CACHE_MAX = 4
 
-    def get_w(e: int):
-        if e not in cache:
-            m13 = w13.decode(e, 2 * inter, hidden)      # [2*inter, hidden], interleaved rows
-            gate_w = m13[0::2]                            # [inter, hidden]
-            up_w = m13[1::2]                              # [inter, hidden]
-            down_w = w2.decode(e, hidden, inter)          # [hidden, inter]
-            cache[e] = (gate_w, up_w, down_w)
-            if len(cache) > 256:
-                cache.clear()
-        return cache[e]
+    def get_w(e: int, device):
+        hit = cache.get(e)
+        if hit is not None:
+            return hit
+        m13 = w13.decode(e, 2 * inter, hidden, device=device)  # [device] bf16
+        gate_w = m13[0::2].contiguous()      # [inter, hidden]
+        up_w = m13[1::2].contiguous()        # [inter, hidden]
+        down_w = w2.decode(e, hidden, inter, device=device).contiguous()  # [hidden, inter]
+        entry = (gate_w, up_w, down_w)
+        cache[e] = entry
+        if len(cache) > CACHE_MAX:
+            oldest = next(iter(cache))
+            if oldest != e:
+                del cache[oldest]
+        return entry
 
     def forward(hidden_states: torch.Tensor, top_k_index: torch.Tensor,
                 top_k_weights: torch.Tensor) -> torch.Tensor:
         final = torch.zeros(hidden_states.shape[0], hidden,
                             dtype=torch.float32, device=hidden_states.device)
         T, K = top_k_index.shape
-        x = hidden_states.float()                      # [T, H]
-        # group token-slot pairs by expert
-        groups: dict[int, tuple[list[int], list[float]]] = {}
-        for t in range(T):
-            for k in range(K):
-                e = int(top_k_index[t, k])
-                if e >= n_exp:
-                    continue
-                w = float(top_k_weights[t, k].detach())
-                if w == 0.0:
-                    continue
-                g = groups.setdefault(e, ([], []))
-                g[0].append(t)
-                g[1].append(w)
+        x = hidden_states.to(torch.bfloat16)         # [T, H] bf16 to match the paged experts
+        # Group on GPU: one sync per forward instead of T*K syncs.  Keep the
+        # ORIGINAL flat indices so token ids survive the compaction.
+        j = (top_k_index.reshape(-1) < n_exp).nonzero(as_tuple=False).reshape(-1).to("cpu")
+        e_cpu = top_k_index.reshape(-1)[j.to(top_k_index.device)].to("cpu", torch.int64)
+        w_cpu = top_k_weights.reshape(-1)[j.to(top_k_weights.device)].detach().to("cpu", torch.float32)
+        pairs: dict[int, tuple[list[int], list[float]]] = {}
+        for i in range(j.numel()):
+            w = float(w_cpu[i])
+            if w == 0.0:
+                continue
+            e = int(e_cpu[i])
+            t = int(j[i]) // K
+            g = pairs.setdefault(e, ([], []))
+            g[0].append(t)
+            g[1].append(w)
+        groups = pairs
         for e, (toks, ws) in groups.items():
-            gate_w, up_w, down_w = get_w(e)
+            gate_w, up_w, down_w = get_w(e, x.device)
+            # after the matmuls, the bf16 copies are freed when the loop var drops
             xt = x[toks]                                # [n, H]
             gate = xt @ gate_w.T                        # [n, inter]
             up = xt @ up_w.T                            # [n, inter]
@@ -549,12 +618,8 @@ def finalize_dtypes(model: torch.nn.Module) -> None:
 
 
 def materialize_expert_placeholders(model: torch.nn.Module) -> None:
-    """The HF expert weight params (gate_up_proj/down_proj, [E,out,in]) stay on
-    meta because the custom forward never reads them. Materialize them as zeros
-    so a later model.to(device) does not fail on meta tensors."""
-    for n, p in model.named_parameters():
-        if p.is_meta and ".mlp.experts." in n:
-            new = torch.zeros(p.shape, dtype=torch.float32)
-            parent_path, _, attr = n.rpartition(".")
-            parent = model.get_submodule(parent_path)
-            setattr(parent, attr, torch.nn.Parameter(new, requires_grad=False))
+    """No-op marker: HF expert weight params (gate_up_proj/down_proj,
+    [E,out,in] each) are NEVER read because the custom forward decodes from
+    the artifact.  Keep them on the meta device and never call .to() on them
+    — materializing zeros would allocate ~98 GB fp32 across 24 layers."""
+    pass
