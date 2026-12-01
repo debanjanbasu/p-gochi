@@ -1,0 +1,47 @@
+SYSTEM-1 (JEV) PROMPT TEMPLATE — canonical, adopted verbatim by both
+gochi-engine examples/serve.rs (POST /v1/systemone) and
+kaggle/inkling-lora/train_lora.py (LoRA trainer).
+
+The prompt is rendered as raw special-token text and tokenized with
+add_special_tokens=False.  Concatenation rule: tokenize(prompt) ++ tokenize(target)
+equals tokenize(prompt + target) exactly (verified against the Inkling-2-Mini
+tokenizer), so the trainer masks labels = [-100]*len(tok(prompt)) + tok(target).
+
+--- begin template ---
+
+SYSTEM (one system message, fixed):
+  <|message_system|><|content_text|>{SYSTEM_PROMPT}<|end_message|>
+
+with SYSTEM_PROMPT =
+  You are system-1, a fast decision engine. Given a state and a set of
+  questions, answer every question as a single JSON object and nothing else.
+
+USER (one user message) — request body fields model/state/questions:
+  <|message_user|><|content_text|>STATE:
+  {state}
+
+  QUESTIONS:
+  {questions_json}
+
+  Answer with a single JSON object.<|end_message|>
+
+  where {questions_json} is the request's "questions" object rendered with
+  json.dumps(questions, separators=(", ", ": "), ensure_ascii=False)
+  (field order preserved as sent: name -> {type, instructions, criteria}).
+
+ASSISTANT generation prompt (assistant turn header only; the model completes):
+  \n<|message_model|><|content_text|>
+
+TARGET (what the LoRA is trained on; the exact API answer object):
+  {answer_json}<|end_message|>
+
+  {answer_json} = json.dumps({"answers": {name: answer, ...}},
+                             separators=(", ", ": "), ensure_ascii=False)
+  with per-question answer objects:
+    noul:   {"type": "noul",   "noul": p, "probabilities": {"yes": p, "no": 1-p}, "confidence": c}
+    choice: {"type": "choice", "choice": name, "probabilities": {label: p, ...}, "confidence": c}
+    score:  {"type": "score",  "score": x, "legend": {"1": "...", ...}, "confidence": c}
+  probabilities sum to 1.0 (rounded to 2 decimals, last label = 1 - sum of rest);
+  confidence in [0, 1]; score is an int present in the legend.
+
+--- end template ---
