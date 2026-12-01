@@ -24,9 +24,12 @@
 //! - [`metal`]: optional Apple Metal intN and NVFP4 expert matvec kernels
 //!   (enabled with feature `metal`).
 
+pub mod adapters;
+pub mod ane;
 pub mod artifact;
 pub mod cpu;
 pub mod decode;
+pub mod drafter;
 pub mod error;
 pub mod hybrid;
 pub mod inkling;

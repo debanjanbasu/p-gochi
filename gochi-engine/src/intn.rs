@@ -347,7 +347,8 @@ mod tests {
             scales.extend_from_slice(&half::f16::from_f32(0.02 + 0.001 * i as f32).to_le_bytes());
             biases.extend_from_slice(&half::f16::from_f32(-0.1 + 0.005 * i as f32).to_le_bytes());
         }
-        let w = IntnRef::new(&codes, &scales, &biases, bits, rows, cols);
+        // codes carries +8 trailing pad; IntnRef wants exactly rows*rb bytes.
+        let w = IntnRef::new(&codes[..rows * rb], &scales, &biases, bits, rows, cols);
         let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.05).sin()).collect();
         let serial = w.matvec(&x);
         let mut parallel = vec![0.0_f32; rows];
@@ -377,7 +378,9 @@ mod tests {
                 scales.extend_from_slice(&half::f16::from_f32(0.01 + 0.001 * i as f32).to_le_bytes());
                 biases.extend_from_slice(&half::f16::from_f32(-0.2 + 0.01 * i as f32).to_le_bytes());
             }
-            let w = IntnRef::new(&codes, &scales, &biases, bits, rows, cols);
+            // codes carries +8 trailing pad for unaligned u32 loads; IntnRef
+            // wants exactly rows*rb bytes, so slice the pad off.
+            let w = IntnRef::new(&codes[..rows * rb], &scales, &biases, bits, rows, cols);
             let dense = w.to_dense();
             let x: Vec<f32> = (0..cols).map(|i| 0.05 * i as f32 - 1.0).collect();
             let y = w.matvec(&x);
