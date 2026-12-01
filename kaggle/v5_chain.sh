@@ -25,6 +25,18 @@ ls -la "${PULL_DIR}"
 echo "==> publishing the dataset"
 ./kaggle/with_kaggle_auth.sh ./kaggle/publish_v5.sh "${PULL_DIR}"
 
+# Kaggle validates a kernel's dataset_sources at PUSH time, so the dataset
+# has to be visible before the eval and LoRA kernels can reference it.
+echo "==> waiting for the dataset to become visible"
+for _ in $(seq 1 30); do
+  if ./kaggle/with_kaggle_auth.sh kaggle datasets list --mine \
+       --search inkling2mini-v5 2>&1 | grep -q "littlebit2-inkling2mini-v5"; then
+    echo "==> dataset is visible"
+    break
+  fi
+  sleep 30
+done
+
 echo "==> pushing the eval kernel"
 ./kaggle/with_kaggle_auth.sh kaggle kernels push -p kaggle/inkling-eval-v5 \
   --accelerator NvidiaTeslaT4 2>&1 | tail -2
