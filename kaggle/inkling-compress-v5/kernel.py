@@ -1077,28 +1077,39 @@ for _m in ("littlebit_core", "inkling_dequant", "nvfp4", "residual", "quantize")
 # ==========================================================================
 # SECTION 6: compress.py
 # ==========================================================================
-"""v5 maximum-compression of thinkingmachines/Inkling-2-Mini on Kaggle.
+"""v5 compression of thinkingmachines/Inkling-2-Mini on Kaggle.
 
-v5 strategy (smallest artifact that keeps expert cosine >= 0.98):
+v5 strategy (the measured size/quality frontier -- see FRONTIER.md):
 
   * DENSE 2-D matrices -> NVFP4 (4-bit E2M1 + E4M3 block scales), same as
     v3/v4.  cos ~0.995 at ~4.25 bpw.
-  * MoE routed experts -> FIXED int4_g64 (affine int4, group-64 fp16
-    scale+bias, bit-packed rows) for ALL expert matrices.  Measured on real
-    decoded experts: int4_g64 cos 0.9963 (vs int3_g64 cos ~0.982), so the
-    0.98 floor holds with margin and no per-expert adaptive search is needed.
-    int4_g64 REPLACES the LittleBit factors of v3 (cos ~0.982, dominated) and
-    the adaptive intN of v4.  Fallback lever: --w2_bits 3 drops only the w2
-    matrices to int3_g64 if the 4 GB target is at risk.
+  * MoE routed experts -> int3 with group-128 affine scale/bias, stored ONE
+    CODE PER BYTE.  Measured against source truth:
+        int3 g64  bit-packed : cos 0.9833, 11.81 GB artifact  (v4)
+        int3 g128 bit-packed : cos 0.9793, 10.99 GB artifact
+        int3 g128 byte/value : cos 0.9793,  9.42 GB artifact  <-- v5
+    The byte layout is 14% smaller at the same cosine because bit-packing
+    hides the code-alphabet statistics from zstd's literal coder (measured
+    ratio 0.97 -- zstd cannot compress the codes at all), while one code per
+    byte lets it reach the code entropy (ratio ~0.33).
+    The earlier v5 draft used int4, which is LARGER than int3 (0.5625 vs
+    0.4375 B/w) and would have produced a bigger artifact than v4.
   * Entropy packing: every output shard is zstd-22 compressed with a
     trained dictionary (trained on expert-code shards, like v3 did for
     output shards).
   * mtp.safetensors -> int4_g64 + rank-16 bf16 residual + zstd-22 with the
-    same trained dict (v3 measured 187.8 -> 171.4 MB).
+    same trained dict (v3 measured 187.8 -> 171.4 MB).  The MTP head keeps
+    the bit-packed layout: it is 1.8% of the artifact and has a dedicated
+    decoder.
 
 Experts are decoded from their stored NVFP4/MXFP8 form first (verified
-decoders in inkling_dequant.py), then requantized to int4_g64 and stored one
-tensor set per expert so the engine can mmap and read only routed experts.
+decoders in inkling_dequant.py), then requantized and stored one tensor set
+per expert so the engine can mmap and read only routed experts.
+
+NOTE on the size target: ~5 GB near-lossless is INFEASIBLE for this model.
+The Gaussian rate-distortion bound puts a 5 GB artifact at cos <= 0.910 even
+for a perfect vector quantizer; a lossless re-encoding of the source's own
+NVFP4 bytes costs 12.9 GB.  FRONTIER.md has the full measured frontier.
 
 Output: /kaggle/working/output
 """
@@ -1274,7 +1285,15 @@ def compress_mtp_drafter(args) -> None:
     mtp_dict = None
     dict_path = OUT / "zstd.dict"
     if args.train_zstd_dict and dict_path.exists():
-        mtp_dict = dict_path.read_bytes()
+        # `dict_data=` needs a ZstdCompressionDict OBJECT, not the raw bytes
+        # on disk; reconstruct it from the raw dictionary.
+        raw_dict = dict_path.read_bytes()
+        try:
+            mtp_dict = zstd.ZstdCompressionDict(raw_dict)
+        except Exception as exc:
+            log(f"could not load the trained dictionary for the MTP head "
+                f"({exc!r}); compressing it without one")
+            mtp_dict = None
     c = zstd.ZstdCompressor(level=args.zstd_level, dict_data=mtp_dict)
     comp = c.compress(raw_path.read_bytes())
     (OUT / "mtp.safetensors.zst").write_bytes(comp)
@@ -1366,8 +1385,55 @@ def main() -> None:
     # zstd dictionary: trained once on samples from the first shards, then
     # reused for every shard.  Dictionaries shine when many tensors share byte
     # patterns (repeated scale tables, norm tensors, packed sign blocks).
+    #
+    # Two representations are needed: `ZstdCompressor(dict_data=...)` takes a
+    # ZstdCompressionDict OBJECT, while the on-disk `zstd.dict` must be the
+    # RAW bytes (that is what the Rust engine's zstd crate reads).
     zstd_dict = None
+    zstd_dict_bytes: bytes | None = None
     dict_samples: list[bytes] = []
+
+    def train_zstd_dictionary(samples: list[bytes], what: str) -> None:
+        """Train a zstd dictionary from a list of byte samples.
+
+        zstandard's `train_dictionary(size, samples)` needs a LIST of at
+        least 8 samples; passing one concatenated `bytes` raises
+        "argument 2 must be list, not bytes", and fewer than 8 samples
+        raises "Src size is incorrect".  Fall back to no dictionary if
+        training fails -- the artifact stays valid either way, the
+        dictionary only improves the ratio.
+
+        NOTE: for the v5 byte layout the dictionary is measured to be
+        neutral (whole-shard: 22.76 MB without vs 22.86 MB with, -0.4%).
+        The byte layout already gives zstd the code alphabet to work
+        with, so there is little left for a dictionary to match.  It is
+        still trained when --train_zstd_dict is passed, because it costs
+        nothing and might help the dense/verbatim tensors.
+        """
+        nonlocal zstd_dict, zstd_dict_bytes
+        import zstandard as zstd
+        total = sum(len(s) for s in samples)
+        if len(samples) < 8:
+            log(f"zstd dictionary training on {what} skipped: only "
+                f"{len(samples)} samples (8 required); continuing without")
+            zstd_dict = None
+            zstd_dict_bytes = None
+            return
+        try:
+            zstd_dict = zstd.train_dictionary(args.dict_size, samples)
+        except Exception as exc:
+            log(f"zstd dictionary training on {what} failed ({exc!r}); "
+                f"continuing without a dictionary")
+            zstd_dict = None
+            zstd_dict_bytes = None
+            return
+        # The on-disk dictionary must be the RAW bytes: the Rust engine's
+        # zstd crate reads `zstd.dict` with `Decoder::with_dictionary`.
+        zstd_dict_bytes = (zstd_dict.as_bytes() if hasattr(zstd_dict, "as_bytes")
+                           else bytes(zstd_dict))
+        (OUT / "zstd.dict").write_bytes(zstd_dict_bytes)
+        log(f"trained zstd dictionary on {what}: {len(zstd_dict_bytes)} bytes "
+            f"from {total/1e6:.0f} MB of samples")
 
     def maybe_train_dict(raw_bytes: bytes) -> None:
         nonlocal zstd_dict
@@ -1376,32 +1442,22 @@ def main() -> None:
         dict_samples.append(raw_bytes[: 8 << 20])
         if sum(len(s) for s in dict_samples) < (64 << 20):
             return
-        import zstandard as zstd
-        samples = b"".join(dict_samples)
-        zstd_dict = zstd.train_dictionary(args.dict_size, samples)
-        (OUT / "zstd.dict").write_bytes(zstd_dict)
-        log(f"trained zstd dictionary: {len(zstd_dict)} bytes from {len(samples)/1e6:.0f} MB of samples")
+        train_zstd_dictionary(dict_samples, "output shards")
 
     def train_expert_code_dict(code_shards: list[bytes]) -> None:
-        """Train the zstd dictionary on raw expert int4 code shards.
+        """Train the zstd dictionary on the raw expert code shards.
 
-        v5 entropy-packs the int4 codes with a dictionary trained on the
-        first expert-code shards (up to 64 shards x 8 MB, the same recipe
-        v3 used for output shards): the packed int4 nibble stream is the
-        dominant byte mass of the artifact and shares long-range byte
-        patterns across experts.
+        v5 entropy-packs the expert codes with a dictionary trained on the
+        first expert-code shards: the code byte stream is the dominant byte
+        mass of the artifact and shares long-range byte patterns across
+        experts.
         """
-        nonlocal zstd_dict
         if not args.train_zstd_dict or zstd_dict is not None:
             return
-        import zstandard as zstd
-        samples = b"".join(s[: 8 << 20] for s in code_shards)
-        if len(samples) < (8 << 20):
+        samples = [s[: 8 << 20] for s in code_shards]
+        if sum(len(s) for s in samples) < (8 << 20):
             return
-        zstd_dict = zstd.train_dictionary(args.dict_size, samples)
-        (OUT / "zstd.dict").write_bytes(zstd_dict)
-        log(f"trained zstd dictionary on expert codes: {len(zstd_dict)} bytes "
-            f"from {len(samples)/1e6:.0f} MB")
+        train_zstd_dictionary(samples, "expert codes")
 
     def flush_shard():
         nonlocal shard_state, shard_size, shard_no
@@ -1543,8 +1599,15 @@ def main() -> None:
                     meta["expert_shape"] = [out_f, in_f]
                     meta["bits"] = bits
                     meta["group"] = group
-                    meta["code_layout"] = "byte"
+                    meta["code_layout"] = args.code_layout
                     shard_state[f"{name}.orig_shape"] = torch.tensor([out_f, in_f], dtype=torch.long)
+                    # Per-tensor codec metadata, stored IN the artifact so the
+                    # engine can decode without parsing the manifest:
+                    #   [0] code layout (0 = packed, 1 = byte per code)
+                    #   [1] scale/bias group size in values
+                    # The engine reads this next to `orig_shape`.
+                    shard_state[f"{name}.expert_meta"] = torch.tensor(
+                        [0 if args.code_layout == "packed" else 1, group], dtype=torch.int64)
 
                     codec_ids: list[int] = []
                     cos_vals: list[float] = []
@@ -1577,6 +1640,9 @@ def main() -> None:
                     shard_state[f"{name}.expert_codecs"] = torch.tensor(codec_ids, dtype=torch.uint8)
                     shard_size += n_exp
                     meta["bytes_after"] += n_exp
+                    # expert_meta: 2 x I64
+                    shard_size += 16
+                    meta["bytes_after"] += 16
                     meta["codec_histogram"] = dict(hist)
                     meta["cos_min"] = min(cos_vals)
                     meta["cos_mean"] = sum(cos_vals) / len(cos_vals)

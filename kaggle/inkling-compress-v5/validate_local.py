@@ -135,17 +135,14 @@ def train_dict(samples: list[bytes], size: int = 1 << 20) -> bytes | None:
     """Train a zstd dictionary, or return None if it cannot be trained.
 
     `zstd.train_dictionary(size, samples)` needs a LIST of at least 8
-    samples (it raises "Src size is incorrect" with fewer), so use the
-    streaming `ZstdTrainer` API and let the caller fall back to no
-    dictionary.
+    samples (it raises "Src size is incorrect" with fewer).  zstandard
+    1.5.7 has no `ZstdTrainer` class -- only this function.
     """
     import zstandard as zstd
     if len(samples) < 8:
-        samples = samples * 8
+        return None
     try:
-        trainer = zstd.ZstdTrainer(level=22, dict_size=size)
-        trainer.train(samples)
-        return trainer.dictionary()
+        return zstd.train_dictionary(size, samples)
     except Exception:
         return None
 

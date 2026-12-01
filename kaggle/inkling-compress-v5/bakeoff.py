@@ -97,14 +97,19 @@ def zstd_size(data: bytes, level: int = 22) -> int:
 
 
 def zstd_dict_size(data: bytes, samples: list[bytes], level: int = 22) -> int:
-    """Train a zstd dictionary on `samples`, then compress `data` with it."""
+    """Train a zstd dictionary on `samples`, then compress `data` with it.
+
+    zstandard 1.5.7 exposes only `train_dictionary(size, samples)`, which
+    needs a LIST of at least 8 samples.  (The earlier `ZstdTrainer` class
+    does not exist in this version -- the AttributeError was swallowed by
+    the except below, so the measured sizes were computed WITHOUT a
+    dictionary.)
+    """
     import zstandard as zstd
-    if not samples:
+    if len(samples) < 8:
         return zstd_size(data, level)
     try:
-        d = zstd.ZstdTrainer(level=level, dict_size=8 * 1024 * 1024)
-        d.train(samples)
-        dic = d.dictionary()
+        dic = zstd.train_dictionary(8 * 1024 * 1024, samples)
         c = zstd.ZstdCompressor(level=level, dict_data=dic)
         return len(c.compress(data))
     except Exception as exc:  # pragma: no cover

@@ -207,7 +207,15 @@ def compress_mtp_drafter(args) -> None:
     mtp_dict = None
     dict_path = OUT / "zstd.dict"
     if args.train_zstd_dict and dict_path.exists():
-        mtp_dict = dict_path.read_bytes()
+        # `dict_data=` needs a ZstdCompressionDict OBJECT, not the raw bytes
+        # on disk; reconstruct it from the raw dictionary.
+        raw_dict = dict_path.read_bytes()
+        try:
+            mtp_dict = zstd.ZstdCompressionDict(raw_dict)
+        except Exception as exc:
+            log(f"could not load the trained dictionary for the MTP head "
+                f"({exc!r}); compressing it without one")
+            mtp_dict = None
     c = zstd.ZstdCompressor(level=args.zstd_level, dict_data=mtp_dict)
     comp = c.compress(raw_path.read_bytes())
     (OUT / "mtp.safetensors.zst").write_bytes(comp)
@@ -299,7 +307,12 @@ def main() -> None:
     # zstd dictionary: trained once on samples from the first shards, then
     # reused for every shard.  Dictionaries shine when many tensors share byte
     # patterns (repeated scale tables, norm tensors, packed sign blocks).
+    #
+    # Two representations are needed: `ZstdCompressor(dict_data=...)` takes a
+    # ZstdCompressionDict OBJECT, while the on-disk `zstd.dict` must be the
+    # RAW bytes (that is what the Rust engine's zstd crate reads).
     zstd_dict = None
+    zstd_dict_bytes: bytes | None = None
     dict_samples: list[bytes] = []
 
     def train_zstd_dictionary(samples: list[bytes], what: str) -> None:
@@ -307,25 +320,41 @@ def main() -> None:
 
         zstandard's `train_dictionary(size, samples)` needs a LIST of at
         least 8 samples; passing one concatenated `bytes` raises
-        "argument 2 must be list, not bytes".  `ZstdTrainer` is the
-        streaming API and handles the sample-count rule itself, so use it
-        and fall back to no dictionary if training fails (the artifact
-        stays valid either way -- the dictionary only improves the ratio).
+        "argument 2 must be list, not bytes", and fewer than 8 samples
+        raises "Src size is incorrect".  Fall back to no dictionary if
+        training fails -- the artifact stays valid either way, the
+        dictionary only improves the ratio.
+
+        NOTE: for the v5 byte layout the dictionary is measured to be
+        neutral (whole-shard: 22.76 MB without vs 22.86 MB with, -0.4%).
+        The byte layout already gives zstd the code alphabet to work
+        with, so there is little left for a dictionary to match.  It is
+        still trained when --train_zstd_dict is passed, because it costs
+        nothing and might help the dense/verbatim tensors.
         """
-        nonlocal zstd_dict
+        nonlocal zstd_dict, zstd_dict_bytes
         import zstandard as zstd
         total = sum(len(s) for s in samples)
+        if len(samples) < 8:
+            log(f"zstd dictionary training on {what} skipped: only "
+                f"{len(samples)} samples (8 required); continuing without")
+            zstd_dict = None
+            zstd_dict_bytes = None
+            return
         try:
-            trainer = zstd.ZstdTrainer(level=args.zstd_level, dict_size=args.dict_size)
-            trainer.train(samples)
-            zstd_dict = trainer.dictionary()
+            zstd_dict = zstd.train_dictionary(args.dict_size, samples)
         except Exception as exc:
             log(f"zstd dictionary training on {what} failed ({exc!r}); "
                 f"continuing without a dictionary")
             zstd_dict = None
+            zstd_dict_bytes = None
             return
-        (OUT / "zstd.dict").write_bytes(zstd_dict)
-        log(f"trained zstd dictionary on {what}: {len(zstd_dict)} bytes "
+        # The on-disk dictionary must be the RAW bytes: the Rust engine's
+        # zstd crate reads `zstd.dict` with `Decoder::with_dictionary`.
+        zstd_dict_bytes = (zstd_dict.as_bytes() if hasattr(zstd_dict, "as_bytes")
+                           else bytes(zstd_dict))
+        (OUT / "zstd.dict").write_bytes(zstd_dict_bytes)
+        log(f"trained zstd dictionary on {what}: {len(zstd_dict_bytes)} bytes "
             f"from {total/1e6:.0f} MB of samples")
 
     def maybe_train_dict(raw_bytes: bytes) -> None:

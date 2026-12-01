@@ -71,21 +71,30 @@ are already byte-addressable), plus a LoRA retrain.
 
 ## v5 as shipped — measured projection
 
-The 9.42 GB above was projected from the code stream alone. The full
-projection, including the scale/bias tables and the fixed costs measured on
-the published v4 artifact, is:
+The 9.42 GB above was projected from the code stream alone. Measured on a
+**real whole shard** (8 w13 + 8 w2 experts, source truth, compressed the
+way the compressor compresses it — one zstd pass over the whole shard):
+
+| | bytes |
+|---|---|
+| shard raw (16 expert matrices) | 65.70 MB |
+| shard zstd-22, no dictionary | 22.76 MB |
+| shard zstd-22, 1 MB dictionary | 22.86 MB (**-0.4% — the dictionary does not help**) |
+
+The compressor writes one shard per group of tensors, and the full model has
+24 layers x 128 experts x 2 matrices = 6144 expert matrices, i.e. 384x the
+measured shard:
 
 | component | bytes |
 |---|---|
-| expert codes (24.46 GB raw, one byte per value, zstd-22 ratio 0.3265) | 7.98 GB |
-| expert scale/bias (0.764 GB raw, ratio 0.5588) | 0.43 GB |
+| experts (22.76 MB x 384) | 8.74 GB |
 | dense NVFP4 (1.082 GB raw, ratio 0.42) | 0.45 GB |
 | verbatim side tensors (1.408 GB raw, ratio 0.42) | 0.59 GB |
 | mtp.safetensors.zst | 0.17 GB |
 | aux (tokenizer/config/index) | 0.03 GB |
-| **total** | **9.67 GB** |
+| **total** | **9.99 GB** |
 
-**12.1% smaller than v4** (10.99 GB) at cos 0.979 vs 0.983.
+**9.1% smaller than v4** (10.99 GB) at cos 0.979 vs 0.983.
 
 Verified against SOURCE TRUTH on real experts:
 
@@ -98,6 +107,20 @@ Note the logical expert shapes: the source stores experts as NVFP4 (two
 values per byte), so the manifest shape `[128, 2304, 1152]` is the PHYSICAL
 byte shape. The logical matrices are 2304x2304 (w13) and 2304x1152 (w2).
 Both are divisible by the 128-value group size.
+
+### A zstd dictionary does not help the byte layout
+
+The byte layout already hands zstd the code alphabet, so there is little
+left for a dictionary to match: measured on a whole shard, the dictionary
+makes it 0.4% *larger*. The v4 (bit-packed) layout is the opposite case —
+there the codes are opaque to zstd and a dictionary is the only way to
+recover any of the structure.
+
+Note that zstandard 1.5.7 exposes only `train_dictionary(size, samples)`,
+which needs a **list** of at least 8 samples; there is no `ZstdTrainer`
+class. The earlier code in `bakeoff.py` called `zstd.ZstdTrainer`, whose
+`AttributeError` was swallowed by an `except`, so every "with dictionary"
+number measured before was really a no-dictionary number.
 
 ## Measurement scripts
 
