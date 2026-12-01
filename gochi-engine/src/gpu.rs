@@ -58,7 +58,7 @@ fn intn_key(w: &IntnRef<'_>) -> CacheKey {
         len: w.codes.len(),
         rows: w.rows,
         cols: w.cols,
-        aux: u64::from(w.bits),
+        aux: u64::from(w.bits) | (u64::from(w.layout.id()) << 8) | ((w.group() as u64) << 16),
     }
 }
 

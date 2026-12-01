@@ -14,7 +14,7 @@ use objc2_metal::{
     MTLBarrierScope, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLSize,
 };
 
-use crate::intn::{GROUP, IntnRef};
+use crate::intn::{GROUP, IntnLayout, IntnRef};
 use crate::nvfp4::{BLOCK, Nvfp4Ref};
 
 use super::{
@@ -46,6 +46,16 @@ impl IntnDeviceWeight {
             return Err(MetalError::InvalidInput(
                 "intN rows and columns must both be nonzero".into(),
             ));
+        }
+        // The Metal kernel implements the v4 packed/group-64 layout only. The
+        // v5 byte layout is served by the CPU decoder, which the GPU dispatch
+        // falls back to when the upload is rejected.
+        if weight.layout != IntnLayout::Packed || weight.group() != GROUP {
+            return Err(MetalError::InvalidInput(format!(
+                "intN Metal kernel supports the packed/group-{GROUP} layout only, got {:?}/group {}",
+                weight.layout,
+                weight.group()
+            )));
         }
         if weight.cols % GROUP != 0 {
             return Err(MetalError::InvalidInput(format!(

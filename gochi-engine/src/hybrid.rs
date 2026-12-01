@@ -40,6 +40,12 @@ pub struct TensorMeta {
     pub split_dim: Option<usize>,
     #[serde(default)]
     pub eff_bit_actual: Option<f64>,
+    /// How intN expert codes are stored (`"packed"` or `"byte"`).
+    #[serde(default)]
+    pub code_layout: Option<String>,
+    /// Values per intN scale/bias group.
+    #[serde(default)]
+    pub group: Option<usize>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -50,6 +56,12 @@ pub struct Manifest {
     pub expert_eff_bit: f64,
     #[serde(default)]
     pub residual_rank: usize,
+    /// Default intN code layout for the artifact (`"packed"` or `"byte"`).
+    #[serde(default)]
+    pub code_layout: Option<String>,
+    /// Default intN group size for the artifact.
+    #[serde(default)]
+    pub expert_group: Option<usize>,
     pub tensors: BTreeMap<String, TensorMeta>,
     pub totals: BTreeMap<String, serde_json::Value>,
 }

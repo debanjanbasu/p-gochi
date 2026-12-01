@@ -7,7 +7,8 @@
 //! - **MoE experts** are stored **one tensor set per expert** so the engine can
 //!   touch only the experts the router picked:
 //!   `<base>.expert_codecs` (`U8 [E]`), `<base>.orig_shape` (`I64 [2]`),
-//!   `<base>.denom` (F32, NVFP4 sources), and per expert
+//!   `<base>.denom` (F32, NVFP4 sources), `<base>.expert_meta` (`I64 [2]` =
+//!   code layout id + group size, v5 only), and per expert
 //!   `<base>.expertNNNN.{codes,scale,bias}` for affine intN or
 //!   `<base>.expertNNNN.{codes,scale,amax}` for the lossless NVFP4 fallback.
 //!
@@ -171,6 +172,50 @@ pub fn dense_nvfp4<'a>(artifact: &'a HybridArtifact, name: &str) -> Result<Nvfp4
     ))
 }
 
+/// Resolve the intN code layout and group size for one expert bank.
+///
+/// Priority: the per-bank metadata tensor written by the v5 compressor
+/// (`<base>.expert_meta` = [layout id, group]), then the per-tensor manifest
+/// entry, then the artifact-wide manifest default. Artifacts with none of
+/// these (v4 and earlier) are all packed/group-64.
+fn resolve_layout_group(
+    manifest: &crate::hybrid::Manifest,
+    base: &str,
+    meta: Option<&[usize]>,
+) -> Result<(IntnLayout, usize)> {
+    let (layout, group) = match meta {
+        Some(meta) if meta.len() >= 2 => {
+            let layout = IntnLayout::from_id(meta[0] as u64).ok_or_else(|| {
+                Error::InvalidFormat(format!("{base}: unknown intN code layout {}", meta[0]))
+            })?;
+            (layout, meta[1])
+        }
+        _ => {
+            let tensor_meta = manifest.tensors.get(base);
+            let spelling = tensor_meta
+                .and_then(|m| m.code_layout.as_deref())
+                .or(manifest.code_layout.as_deref());
+            let layout = match spelling {
+                None => IntnLayout::Packed,
+                Some(s) => IntnLayout::parse(s).ok_or_else(|| {
+                    Error::InvalidFormat(format!("{base}: unknown intN code layout `{s}`"))
+                })?,
+            };
+            let group = tensor_meta
+                .and_then(|m| m.group)
+                .or(manifest.expert_group)
+                .unwrap_or(layout.default_group());
+            (layout, group)
+        }
+    };
+    if group == 0 {
+        return Err(Error::InvalidFormat(format!(
+            "{base}: intN group size must be nonzero"
+        )));
+    }
+    Ok((layout, group))
+}
+
 /// A lazily-indexed bank of per-expert matrices for one `w13_weight`/`w2_weight`.
 pub struct ExpertBank<'a> {
     artifact: &'a HybridArtifact,
@@ -182,6 +227,8 @@ pub struct ExpertBank<'a> {
     denom: f32,
     /// How the expert codes are stored (packed in v4, byte-per-code in v5).
     layout: IntnLayout,
+    /// Values per scale/bias group.
+    group: usize,
 }
 
 impl<'a> ExpertBank<'a> {
@@ -197,14 +244,13 @@ impl<'a> ExpertBank<'a> {
             Ok(d) => d[0],
             Err(_) => 2688.0,
         };
-        // v5 stores `<base>.expert_meta` = [layout id, group size]. Artifacts
-        // without it (v4 and earlier) are all packed/group-64.
-        let layout = match artifact.i64_shape(&format!("{base}.expert_meta")) {
-            Ok(meta) if meta.len() >= 2 => IntnLayout::from_id(meta[0] as u64).ok_or_else(|| {
-                Error::InvalidFormat(format!("{base}: unknown intN code layout {}", meta[0]))
-            })?,
-            _ => IntnLayout::Packed,
-        };
+        // Layout and group size come from the per-bank metadata tensor written
+        // by the v5 compressor (`<base>.expert_meta` = [layout id, group]),
+        // falling back to the manifest (see `resolve_layout_group`).
+        let meta = artifact
+            .i64_shape(&format!("{base}.expert_meta"))
+            .ok();
+        let (layout, group) = resolve_layout_group(&artifact.manifest, base, meta.as_deref())?;
         Ok(Self {
             artifact,
             base: base.to_string(),
@@ -214,6 +260,7 @@ impl<'a> ExpertBank<'a> {
             codecs,
             denom,
             layout,
+            group,
         })
     }
 
@@ -239,7 +286,14 @@ impl<'a> ExpertBank<'a> {
             bits @ (2 | 3 | 4) => {
                 let bias = self.artifact.bytes(&format!("{name}.bias"))?;
                 Ok(WeightRef::Intn(IntnRef::with_layout(
-                    codes, scale, bias, bits, out_f, in_f, self.layout,
+                    codes,
+                    scale,
+                    bias,
+                    bits,
+                    out_f,
+                    in_f,
+                    self.layout,
+                    self.group,
                 )))
             }
             CODEC_NVFP4 => {
@@ -287,6 +341,8 @@ impl<'a> ExpertBank<'a> {
 mod tests {
     use super::*;
     use crate::hybrid::HybridArtifact;
+    use crate::intn::GROUP;
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
 
     /// The fixture directory is produced by
@@ -341,6 +397,7 @@ mod tests {
         };
         // The layout must have been discovered from expert_meta.
         assert_eq!(intn.layout, crate::intn::IntnLayout::Byte);
+        assert_eq!(intn.group(), crate::intn::GROUP_BYTE);
         let dense = intn.to_dense();
         for (r, row) in want.iter().enumerate() {
             for (c, want_v) in row.iter().enumerate() {
@@ -351,5 +408,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Build a manifest stub for the layout resolution rules.
+    fn manifest_stub(
+        artifact_layout: Option<&str>,
+        artifact_group: Option<usize>,
+        tensor_layout: Option<&str>,
+        tensor_group: Option<usize>,
+    ) -> crate::hybrid::Manifest {
+        let mut tensors = BTreeMap::new();
+        let meta = crate::hybrid::TensorMeta {
+            kind: "intn_experts".to_string(),
+            shape: vec![1, 4, 256],
+            seconds: 0.0,
+            bytes_after: 0,
+            split_dim: None,
+            eff_bit_actual: None,
+            code_layout: tensor_layout.map(str::to_string),
+            group: tensor_group,
+        };
+        tensors.insert("base".to_string(), meta);
+        crate::hybrid::Manifest {
+            source_model: "test".to_string(),
+            strategy: "test".to_string(),
+            expert_eff_bit: 0.0,
+            residual_rank: 0,
+            code_layout: artifact_layout.map(str::to_string),
+            expert_group: artifact_group,
+            tensors,
+            totals: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn layout_resolution_defaults_to_packed_group_64() {
+        let m = manifest_stub(None, None, None, None);
+        assert_eq!(
+            resolve_layout_group(&m, "base", None).unwrap(),
+            (IntnLayout::Packed, GROUP)
+        );
+    }
+
+    #[test]
+    fn layout_resolution_reads_artifact_manifest_defaults() {
+        let m = manifest_stub(Some("byte"), Some(128), None, None);
+        assert_eq!(
+            resolve_layout_group(&m, "base", None).unwrap(),
+            (IntnLayout::Byte, 128)
+        );
+    }
+
+    #[test]
+    fn layout_resolution_prefers_per_tensor_manifest_entry() {
+        let m = manifest_stub(Some("byte"), Some(128), Some("packed"), Some(64));
+        assert_eq!(
+            resolve_layout_group(&m, "base", None).unwrap(),
+            (IntnLayout::Packed, 64)
+        );
+    }
+
+    #[test]
+    fn layout_resolution_prefers_expert_meta_tensor() {
+        let m = manifest_stub(Some("packed"), Some(64), Some("packed"), Some(64));
+        assert_eq!(
+            resolve_layout_group(&m, "base", Some(&[1, 128])).unwrap(),
+            (IntnLayout::Byte, 128)
+        );
+    }
+
+    #[test]
+    fn layout_resolution_rejects_unknown_layout() {
+        let m = manifest_stub(Some("nonsense"), None, None, None);
+        assert!(resolve_layout_group(&m, "base", None).is_err());
     }
 }
