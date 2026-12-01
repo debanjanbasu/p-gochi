@@ -40,6 +40,7 @@ import argparse
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -240,6 +241,12 @@ def main() -> None:
                          "'packed' is the v4 layout (10.99 GB at the same cosine)")
     ap.add_argument("--only", type=str, default="",
                     help="only process tensors whose name contains this substring (smoke tests)")
+    ap.add_argument("--layers", type=str, default="",
+                    help="only process the transformer layers in this range, "
+                         "e.g. '0-5' or '0,3,7'. The layer number is the one "
+                         "after 'layers.' in the tensor name.  Used to split a "
+                         "full compression across several Kaggle runs, each "
+                         "under the 12 h GPU session limit")
     ap.add_argument("--max_shards", type=int, default=0,
                     help="stop after this many source shards (0 = all)")
     ap.add_argument("--residual_rank", type=int, default=16,
@@ -288,6 +295,46 @@ def main() -> None:
     files = hf_file_map()
     index = download_index()
     weight_map = index["weight_map"]
+
+    # --layers selects which transformer layers this run compresses, so a
+    # full compression can be split across several Kaggle runs, each under
+    # the 12 h GPU session limit.  "0-5" is a range, "0,3,7" a list.
+    wanted_layers: set[int] | None = None
+    if args.layers:
+        wanted_layers = set()
+        for part in args.layers.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "-" in part:
+                lo_s, hi_s = part.split("-", 1)
+                lo, hi = int(lo_s), int(hi_s)
+                wanted_layers.update(range(lo, hi + 1))
+            else:
+                wanted_layers.add(int(part))
+        if not wanted_layers:
+            wanted_layers = None
+        else:
+            log(f"layer filter: {sorted(wanted_layers)}")
+
+    def layer_of(name: str) -> int | None:
+        """The transformer layer index in a tensor name, or None."""
+        m = re.search(r"layers\.(\d+)\.", name)
+        return int(m.group(1)) if m else None
+
+    def keep(name: str) -> bool:
+        if args.only and args.only not in name:
+            return False
+        if wanted_layers is not None:
+            lay = layer_of(name)
+            # Tensors that are not part of a layer (embed, attn_res, ...)
+            # are kept by every run, so each run's shard is self-contained
+            # for the shared tensors and they are de-duplicated when the
+            # shards are merged.
+            if lay is not None and lay not in wanted_layers:
+                return False
+        return True
+
     per_shard = defaultdict(list)
     for name, shard in weight_map.items():
         per_shard[shard].append(name)
@@ -436,9 +483,9 @@ def main() -> None:
     for si, shard in enumerate(sorted(per_shard)):
         if args.max_shards and si >= args.max_shards:
             break
-        # Skip whole shards when --only excludes every tensor they hold, so a
-        # smoke test does not download 19 GB it will never read.
-        if args.only and not any(args.only in n for n in per_shard[shard]):
+        # Skip whole shards when the filter excludes every tensor they hold,
+        # so a smoke test does not download 19 GB it will never read.
+        if not any(keep(n) for n in per_shard[shard]):
             continue
         src_path = DL / shard
         if not src_path.exists():
@@ -450,7 +497,7 @@ def main() -> None:
             for name in sorted(per_shard[shard]):
                 if name not in names:
                     continue
-                if args.only and args.only not in name:
+                if not keep(name):
                     continue
                 sm = f.get_slice(name)
                 shape = list(sm.get_shape())
@@ -524,30 +571,36 @@ def main() -> None:
                     aname = f"{base}{which}_weight_amax"
                     dname = f"{base}{which}_weight_outer_scale_denominator"
                     if kind == "nvfp4_experts":
-                        src_w = f.get_tensor(name)
-                        src_s = f.get_tensor(sname)
-                        src_a = f.get_tensor(aname)
+                        # Read ONE expert at a time, by slice.  The source is
+                        # a single 19 GB safetensors file, so materializing a
+                        # whole [128, rows, cols//2] bank with get_tensor()
+                        # costs a 340 MB random-access read into that file
+                        # per expert tensor.  get_slice(name)[eidx] reads only
+                        # that expert's bytes.
+                        sw = f.get_slice(name)
+                        ss = f.get_slice(sname)
+                        sa = f.get_slice(aname)
                         denom = float(f.get_tensor(dname).reshape(-1)[0])
                         # Decode ONE expert at a time.  Decoding the whole
                         # bank costs a ~13 GB peak (2.7 GB result + 5.4 GB
                         # lo/hi/stack intermediates) on a 13 GB Kaggle T4,
                         # which swaps or OOMs; per-expert peaks at ~21 MB.
                         # Each expert is independent, so results are identical.
-                        out_f, in_f = src_w.shape[1], src_w.shape[2] * 2
+                        out_f, in_f = sw.get_shape()[1], sw.get_shape()[2] * 2
                         shard_state[f"{name}.denom"] = torch.tensor([denom], dtype=torch.float32)
 
                         def decode_expert(eidx: int) -> torch.Tensor:
-                            return decode_nvfp4_expert(src_w[eidx], src_s[eidx],
-                                                      src_a[eidx], denom)
+                            return decode_nvfp4_expert(sw[eidx], ss[eidx],
+                                                      sa[eidx], denom)
                     else:
-                        src_w = f.get_tensor(name)
-                        src_s = f.get_tensor(sname)
-                        out_f, in_f = src_w.shape[1], src_w.shape[2]
+                        sw = f.get_slice(name)
+                        ss = f.get_slice(sname)
+                        out_f, in_f = sw.get_shape()[1], sw.get_shape()[2]
                         shard_state[f"{name}.denom"] = torch.tensor([0.0], dtype=torch.float32)
 
                         def decode_expert(eidx: int) -> torch.Tensor:
                             return decode_mxfp8_experts(
-                                src_w[eidx:eidx + 1], src_s[eidx:eidx + 1])[0]
+                                sw[eidx:eidx + 1], ss[eidx:eidx + 1])[0]
                     meta["expert_shape"] = [out_f, in_f]
                     meta["bits"] = bits
                     meta["group"] = group
