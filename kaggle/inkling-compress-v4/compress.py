@@ -14,7 +14,7 @@ v4 strategy (chosen from *measured* codec bake-offs on real decoded experts):
     width keeps its source NVFP4/MXFP8 bytes verbatim, so the quality floor
     holds per expert, not just on average.  Experts are stored one tensor
     set per expert so the engine can mmap and read only the routed experts.
-  * The whole output shard is zstd-19 compressed at the end (nano-ai's
+  * The whole output shard is zstd-22 compressed at the end (nano-ai's
     artifact.rs trick); byte-plane shuffle helps the BF16 verbatim tensors.
 
 Output: /kaggle/working/output

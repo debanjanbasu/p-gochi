@@ -10,7 +10,7 @@ Strategy (per the size/quality analysis):
     rank-r BF16 residual SVD of the quantization error (SERQ/EoRA style),
     which recovers most of the loss.  Experts are decoded from their stored
     NVFP4/MXFP8 form first (verified decoders in inkling_dequant.py).
-  * The whole output shard is zstd-19 compressed at the end (nano-ai's
+  * The whole output shard is zstd-22 compressed at the end (nano-ai's
     artifact.rs trick); byte-plane shuffle helps the BF16 verbatim tensors.
 
 Output: /kaggle/working/output

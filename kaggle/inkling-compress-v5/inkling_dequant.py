@@ -74,34 +74,6 @@ def decode_nvfp4_experts(codes_u8: torch.Tensor,
     return vals * scales * global_scale
 
 
-def decode_nvfp4_experts_batched(codes_u8: torch.Tensor,
-                                 block_scale: torch.Tensor,
-                                 amax: torch.Tensor,
-                                 denominator: float = NVFP4_DENOMINATOR,
-                                 batch: int = 8) -> torch.Tensor:
-    """Decode NVFP4-packed expert weights in bounded-memory batches.
-
-    `decode_nvfp4_experts` materializes the whole bank at once: for
-    Inkling-2-Mini that is 128 x 2304 x 2304 float32 = 2.7 GB for the
-    result plus 5.4 GB for the lo/hi/stack intermediates -- a ~13 GB peak
-    on a 13 GB Kaggle T4, which swaps or OOMs.
-
-    Decoding a few experts at a time keeps the peak at a few hundred MB
-    with identical results (each expert is independent).
-    """
-    e = codes_u8.shape[0]
-    out = []
-    for start in range(0, e, batch):
-        stop = min(start + batch, e)
-        out.append(decode_nvfp4_experts(
-            codes_u8[start:stop],
-            block_scale[start:stop],
-            amax[start:stop],
-            denominator,
-        ))
-    return torch.cat(out, dim=0)
-
-
 def decode_nvfp4_expert(codes_u8: torch.Tensor,
                         block_scale: torch.Tensor,
                         amax: torch.Tensor,

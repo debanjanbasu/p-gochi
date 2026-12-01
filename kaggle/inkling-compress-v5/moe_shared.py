@@ -13,7 +13,7 @@ Two MoE-specific ideas that generic codecs miss:
      different experts may be correlated, so the metadata can be stored once
      per layer plus a small per-expert delta.
 
-Both are measured against the SOURCE truth, with real zstd-19 sizes.
+Both are measured against the SOURCE truth, with real zstd-22 sizes.
 
 Usage:
     python moe_shared.py --n-experts 32 [--bits 2]

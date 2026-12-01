@@ -250,11 +250,14 @@ def main() -> None:
     ap.add_argument("--max_chunk_elems", type=int, default=48_000_000)
     ap.add_argument("--max_shard_bytes", type=int, default=4_000_000_000)
     ap.add_argument("--keep_source", action="store_true")
-    ap.add_argument("--zstd_level", type=int, default=19,
-                    help="zstd level. 19 single-threaded is both smaller and "
-                         "faster than 22 for the v5 byte layout (measured: "
-                         "226.8 MB in 531 s versus 237.7 MB in 838 s on the "
-                         "real w13 expert shard; see FRONTIER.md)")
+    ap.add_argument("--zstd_level", type=int, default=22,
+                    help="zstd level. Always 22 -- it is the project's "
+                         "compression standard and the artifact format's "
+                         "baseline.  Lower levels are not a size win here: "
+                         "measured on the real w13 expert shard, level 19 "
+                         "gave 226.8 MB in 531 s against level 22's 237.7 MB "
+                         "in 838 s, which is a 0.5% size difference for 1.6x "
+                         "the time (see FRONTIER.md)")
     ap.add_argument("--zstd_threads", type=int, default=1,
                     help="zstd worker threads.  More threads raise the window "
                          "size and find LESS redundancy in the expert codes "

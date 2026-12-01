@@ -64,7 +64,7 @@ def _kernel_main() -> None:
         "--expert_group", "128",
         "--code_layout", "byte",
         "--residual_rank", "16",
-        "--zstd_level", "19",
+        "--zstd_level", "22",
         "--zstd_threads", "1",
         "--train_zstd_dict",
     ]

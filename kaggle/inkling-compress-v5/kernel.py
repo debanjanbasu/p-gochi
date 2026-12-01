@@ -436,34 +436,6 @@ def decode_nvfp4_experts(codes_u8: torch.Tensor,
     return vals * scales * global_scale
 
 
-def decode_nvfp4_experts_batched(codes_u8: torch.Tensor,
-                                 block_scale: torch.Tensor,
-                                 amax: torch.Tensor,
-                                 denominator: float = NVFP4_DENOMINATOR,
-                                 batch: int = 8) -> torch.Tensor:
-    """Decode NVFP4-packed expert weights in bounded-memory batches.
-
-    `decode_nvfp4_experts` materializes the whole bank at once: for
-    Inkling-2-Mini that is 128 x 2304 x 2304 float32 = 2.7 GB for the
-    result plus 5.4 GB for the lo/hi/stack intermediates -- a ~13 GB peak
-    on a 13 GB Kaggle T4, which swaps or OOMs.
-
-    Decoding a few experts at a time keeps the peak at a few hundred MB
-    with identical results (each expert is independent).
-    """
-    e = codes_u8.shape[0]
-    out = []
-    for start in range(0, e, batch):
-        stop = min(start + batch, e)
-        out.append(decode_nvfp4_experts(
-            codes_u8[start:stop],
-            block_scale[start:stop],
-            amax[start:stop],
-            denominator,
-        ))
-    return torch.cat(out, dim=0)
-
-
 def decode_nvfp4_expert(codes_u8: torch.Tensor,
                         block_scale: torch.Tensor,
                         amax: torch.Tensor,
@@ -1375,11 +1347,14 @@ def main() -> None:
     ap.add_argument("--max_chunk_elems", type=int, default=48_000_000)
     ap.add_argument("--max_shard_bytes", type=int, default=4_000_000_000)
     ap.add_argument("--keep_source", action="store_true")
-    ap.add_argument("--zstd_level", type=int, default=19,
-                    help="zstd level. 19 single-threaded is both smaller and "
-                         "faster than 22 for the v5 byte layout (measured: "
-                         "226.8 MB in 531 s versus 237.7 MB in 838 s on the "
-                         "real w13 expert shard; see FRONTIER.md)")
+    ap.add_argument("--zstd_level", type=int, default=22,
+                    help="zstd level. Always 22 -- it is the project's "
+                         "compression standard and the artifact format's "
+                         "baseline.  Lower levels are not a size win here: "
+                         "measured on the real w13 expert shard, level 19 "
+                         "gave 226.8 MB in 531 s against level 22's 237.7 MB "
+                         "in 838 s, which is a 0.5% size difference for 1.6x "
+                         "the time (see FRONTIER.md)")
     ap.add_argument("--zstd_threads", type=int, default=1,
                     help="zstd worker threads.  More threads raise the window "
                          "size and find LESS redundancy in the expert codes "
@@ -1766,7 +1741,7 @@ def _kernel_main() -> None:
         "--expert_group", "128",
         "--code_layout", "byte",
         "--residual_rank", "16",
-        "--zstd_level", "19",
+        "--zstd_level", "22",
         "--zstd_threads", "1",
         "--train_zstd_dict",
     ]

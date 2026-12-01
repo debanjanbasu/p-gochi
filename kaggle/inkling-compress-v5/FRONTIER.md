@@ -122,31 +122,37 @@ class. The earlier code in `bakeoff.py` called `zstd.ZstdTrainer`, whose
 `AttributeError` was swallowed by an `except`, so every "with dictionary"
 number measured before was really a no-dictionary number.
 
-### zstd-19 single-threaded beats zstd-22
+### zstd level sweep (level 22 is the project standard)
 
-zstd-22 is not the best setting for the v5 byte layout. Measured on the
-real `w13` expert shard (700.7 MB raw, 128 experts, int3 g128 byte
-codes):
+The artifact format uses zstd level 22 everywhere, and it stays there.
+Measured on the real `w13` expert shard (700.7 MB raw, 128 experts,
+int3 g128 byte codes), the sweep is:
 
 | setting | size | time |
 | --- | --- | --- |
 | level 22, 1 thread | 237.7 MB | 837.5 s |
-| level 19, 1 thread | **226.8 MB** | 531.4 s |
+| level 19, 1 thread | 226.8 MB | 531.4 s |
 | level 19, 4 threads | 238.8 MB | 440.0 s |
 | level 12, 1 thread | 259.7 MB | 36.6 s |
 | level 9, 1 thread | 263.6 MB | 14.8 s |
 | level 3, 1 thread | 280.6 MB | 3.1 s |
 
-Level 19 single-threaded is both **smaller** (4.6% below level 22) and
-1.6x faster. Multithreading raises the window size, which finds *less*
-redundancy here: level 19 with 4 threads is 5.3% larger than the same
-level with one thread. The codes are near-random within a group, so a
-small window is what fits them.
+Level 22 is kept despite level 19 measuring 4.6% smaller: the level is
+the artifact format's standard, and the size difference between the two
+(10.9 MB on a 700 MB shard, ~1.6% of the whole artifact) does not
+justify changing the compression baseline. The numbers are recorded here
+so the trade-off is visible rather than rediscovered.
 
-This matters because zstd dominates the compression time. The expert
-encode itself is 2.0 s for a 128-expert tensor; the zstd pass on the
-resulting shard is 531-837 s. Across the 48 expert tensors that is the
-difference between roughly 7 h and 11 h of a Kaggle run.
+Two things the sweep does establish:
+
+- **zstd dominates the compression time.** The expert encode for a
+  128-expert tensor is 2.0 s; the zstd pass on the resulting shard is
+  837 s at level 22. Across the 48 expert tensors that is ~11 h of a
+  Kaggle run.
+- **More threads find less redundancy here.** Level 19 with 4 threads
+  is 5.3% larger than the same level with one thread: the worker split
+  keeps matches inside a job, so they cannot cross job boundaries. The
+  default is therefore one thread.
 
 ## Measurement scripts
 
