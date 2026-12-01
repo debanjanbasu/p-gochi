@@ -260,7 +260,7 @@ def compare_against_source(artifact: Path, sample_experts: int = 2,
             scale = cc.shard.tensor(f"{cc.bank}.expert{eidx:04d}.scale")
             bias = cc.shard.tensor(f"{cc.bank}.expert{eidx:04d}.bias")
             got = decode_intn_expert(codes, scale, bias, bits, rows, cols,
-                                      cc.layout).to(torch.float32)
+                                      cc.layout, cc.group).to(torch.float32)
             rel = float(torch.linalg.norm(got - src_t) /
                         torch.linalg.norm(src_t).clamp_min(1e-12))
             cos = float(torch.nn.functional.cosine_similarity(

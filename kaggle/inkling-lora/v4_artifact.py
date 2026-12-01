@@ -177,20 +177,26 @@ def unpack_intn_rows(codes_u8: torch.Tensor, bits: int, rows: int, cols: int) ->
 def decode_intn_expert(codes_u8: torch.Tensor, scale_f16: torch.Tensor,
                        bias_f16: torch.Tensor, bits: int,
                        rows: int, cols: int,
-                       layout: str = "packed") -> torch.Tensor:
+                       layout: str = "packed",
+                       group: int | None = None) -> torch.Tensor:
     """Decode an affine intN expert matrix.
 
     `layout='packed'` is the v4 layout (LSB-first bit-packed, group 64).
     `layout='byte'` is the v5 layout (one code per byte, group 128).  The
     two decode to IDENTICAL values for the same logical codes; only the
     stored bytes differ.
+
+    `group` is the number of values per affine scale/bias group.  It is
+    stored in the artifact's `<bank>.expert_meta` tensor; pass it when the
+    artifact is available, otherwise the per-layout defaults apply.  The
+    defaults are only correct for the recipes that produced them.
     """
     if layout == "byte":
         codes = codes_u8.reshape(rows, cols).to(torch.float32)
-        group = 128
+        group = 128 if group is None else group
     elif layout == "packed":
         codes = unpack_intn_rows(codes_u8, bits, rows, cols).to(torch.float32)
-        group = 64
+        group = 64 if group is None else group
     else:
         raise ValueError(f"unknown intN layout {layout!r}")
     groups = cols // group
@@ -451,6 +457,7 @@ class ExpertCodecs:
         # v5 stores `<bank>.expert_meta` = [layout id, group size]; v4 and
         # earlier have no such tensor and are packed/group-64.
         self.layout = "packed"
+        self.group: int | None = None
         try:
             meta = shard.tensor(bank + ".expert_meta").numpy().reshape(-1).tolist()
         except Exception:
@@ -460,6 +467,8 @@ class ExpertCodecs:
                 self.layout = "byte"
             elif int(meta[0]) != 0:
                 raise ValueError(f"{bank}: unknown intN code layout {meta[0]}")
+        if len(meta) >= 2:
+            self.group = int(meta[1])
 
     def decode(self, e: int, rows: int, cols: int, device=None) -> torch.Tensor:
         bits = int(self.codecs[e])
@@ -472,9 +481,11 @@ class ExpertCodecs:
             codes = codes.to(device, non_blocking=True)
             scale = scale.to(device, non_blocking=True)
             bias = bias.to(device, non_blocking=True)
-            w = decode_intn_expert(codes, scale, bias, bits, rows, cols, self.layout)
+            w = decode_intn_expert(codes, scale, bias, bits, rows, cols,
+                                   self.layout, self.group)
             return w.to(torch.bfloat16)
-        w = decode_intn_expert(codes, scale, bias, bits, rows, cols, self.layout)
+        w = decode_intn_expert(codes, scale, bias, bits, rows, cols,
+                               self.layout, self.group)
         return w.to(device) if device is not None else w
 
 
