@@ -492,8 +492,15 @@ def main() -> None:
                     meta["expert_shape"] = [out_f, in_f]
                     meta["bits"] = bits
                     meta["group"] = group
-                    meta["code_layout"] = "byte"
+                    meta["code_layout"] = args.code_layout
                     shard_state[f"{name}.orig_shape"] = torch.tensor([out_f, in_f], dtype=torch.long)
+                    # Per-tensor codec metadata, stored IN the artifact so the
+                    # engine can decode without parsing the manifest:
+                    #   [0] code layout (0 = packed, 1 = byte per code)
+                    #   [1] scale/bias group size in values
+                    # The engine reads this next to `orig_shape`.
+                    shard_state[f"{name}.expert_meta"] = torch.tensor(
+                        [0 if args.code_layout == "packed" else 1, group], dtype=torch.int64)
 
                     codec_ids: list[int] = []
                     cos_vals: list[float] = []
@@ -526,6 +533,9 @@ def main() -> None:
                     shard_state[f"{name}.expert_codecs"] = torch.tensor(codec_ids, dtype=torch.uint8)
                     shard_size += n_exp
                     meta["bytes_after"] += n_exp
+                    # expert_meta: 2 x I64
+                    shard_size += 16
+                    meta["bytes_after"] += 16
                     meta["codec_histogram"] = dict(hist)
                     meta["cos_min"] = min(cos_vals)
                     meta["cos_mean"] = sum(cos_vals) / len(cos_vals)

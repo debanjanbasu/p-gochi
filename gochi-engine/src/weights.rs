@@ -16,7 +16,7 @@
 
 use crate::error::{Error, Result};
 use crate::hybrid::HybridArtifact;
-use crate::intn::IntnRef;
+use crate::intn::{IntnLayout, IntnRef};
 use crate::nvfp4::Nvfp4Ref;
 
 /// Codec id marking an expert kept as source NVFP4 bytes (lossless).
@@ -180,6 +180,8 @@ pub struct ExpertBank<'a> {
     pub in_features: usize,
     codecs: Vec<u8>,
     denom: f32,
+    /// How the expert codes are stored (packed in v4, byte-per-code in v5).
+    layout: IntnLayout,
 }
 
 impl<'a> ExpertBank<'a> {
@@ -195,6 +197,14 @@ impl<'a> ExpertBank<'a> {
             Ok(d) => d[0],
             Err(_) => 2688.0,
         };
+        // v5 stores `<base>.expert_meta` = [layout id, group size]. Artifacts
+        // without it (v4 and earlier) are all packed/group-64.
+        let layout = match artifact.i64_shape(&format!("{base}.expert_meta")) {
+            Ok(meta) if meta.len() >= 2 => IntnLayout::from_id(meta[0] as u64).ok_or_else(|| {
+                Error::InvalidFormat(format!("{base}: unknown intN code layout {}", meta[0]))
+            })?,
+            _ => IntnLayout::Packed,
+        };
         Ok(Self {
             artifact,
             base: base.to_string(),
@@ -203,6 +213,7 @@ impl<'a> ExpertBank<'a> {
             in_features: shape[1],
             codecs,
             denom,
+            layout,
         })
     }
 
@@ -227,7 +238,9 @@ impl<'a> ExpertBank<'a> {
         match self.codecs[e] {
             bits @ (2 | 3 | 4) => {
                 let bias = self.artifact.bytes(&format!("{name}.bias"))?;
-                Ok(WeightRef::Intn(IntnRef::new(codes, scale, bias, bits, out_f, in_f)))
+                Ok(WeightRef::Intn(IntnRef::with_layout(
+                    codes, scale, bias, bits, out_f, in_f, self.layout,
+                )))
             }
             CODEC_NVFP4 => {
                 let amax = self.artifact.f32(&format!("{name}.amax"))?;
