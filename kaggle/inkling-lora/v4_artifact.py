@@ -85,6 +85,15 @@ class ShardReader:
         cached = cache_dir / (self.path.name + ".raw")
         if not cached.is_file() or cached.stat().st_size == 0:
             dctx = zstd.ZstdDecompressor()
+            # A shard compressed WITH a zstd dictionary needs that same
+            # dictionary to decompress.  The compressor writes it as
+            # `zstd.dict` next to the shards, so look for it there.  The
+            # file holds the RAW dictionary bytes; python-zstandard wants a
+            # ZstdCompressionDict object built from them.
+            dict_path = self.path.parent / "zstd.dict"
+            if dict_path.is_file():
+                dctx = zstd.ZstdDecompressor(
+                    dict_data=zstd.ZstdCompressionDict(dict_path.read_bytes()))
             with open(self.path, "rb") as f, open(str(cached) + ".tmp", "wb") as w:
                 with dctx.stream_reader(f) as r:
                     while True:
