@@ -251,6 +251,29 @@ impl HybridArtifact {
         Ok(out)
     }
 
+    /// Load the MTP (multi-token prediction) draft head.
+    ///
+    /// The compressor ships it as `mtp.safetensors.zst`, compressed with the
+    /// SAME trained zstd dictionary as the shards, so `zstd.dict` next to it
+    /// is required to decompress.  Returns the decompressed safetensors
+    /// path; the caller reads the tensors from it.
+    pub fn mtp_path(&self) -> Result<PathBuf> {
+        let path = self.dir.join("mtp.safetensors.zst");
+        if !path.is_file() {
+            return Err(Error::MissingTensor("mtp.safetensors.zst".into()));
+        }
+        let dict_path = self.dir.join("zstd.dict");
+        let dict = if dict_path.exists() {
+            Some(std::fs::read(&dict_path).map_err(|source| Error::Io {
+                path: dict_path.clone(),
+                source,
+            })?)
+        } else {
+            None
+        };
+        Self::ensure_decoded(&self.dir, &path, dict.as_deref())
+    }
+
     /// True when `name` exists in any shard (or is a manifest source tensor whose
     /// pieces exist).
     #[must_use]
