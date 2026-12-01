@@ -216,7 +216,8 @@ def compress_mtp_drafter(args) -> None:
             log(f"could not load the trained dictionary for the MTP head "
                 f"({exc!r}); compressing it without one")
             mtp_dict = None
-    c = zstd.ZstdCompressor(level=args.zstd_level, dict_data=mtp_dict)
+    c = zstd.ZstdCompressor(level=args.zstd_level, dict_data=mtp_dict,
+                            threads=args.zstd_threads)
     comp = c.compress(raw_path.read_bytes())
     (OUT / "mtp.safetensors.zst").write_bytes(comp)
     raw_path.unlink()
@@ -249,7 +250,16 @@ def main() -> None:
     ap.add_argument("--max_chunk_elems", type=int, default=48_000_000)
     ap.add_argument("--max_shard_bytes", type=int, default=4_000_000_000)
     ap.add_argument("--keep_source", action="store_true")
-    ap.add_argument("--zstd_level", type=int, default=22)
+    ap.add_argument("--zstd_level", type=int, default=19,
+                    help="zstd level. 19 single-threaded is both smaller and "
+                         "faster than 22 for the v5 byte layout (measured: "
+                         "226.8 MB in 531 s versus 237.7 MB in 838 s on the "
+                         "real w13 expert shard; see FRONTIER.md)")
+    ap.add_argument("--zstd_threads", type=int, default=1,
+                    help="zstd worker threads.  More threads raise the window "
+                         "size and find LESS redundancy in the expert codes "
+                         "(level 19: 238.8 MB with 4 threads versus 226.8 MB "
+                         "with 1), so the default is 1")
     ap.add_argument("--no_zstd", action="store_true")
     ap.add_argument("--train_zstd_dict", action="store_true",
                     help="train a zstd dictionary on the first shards and reuse it")
@@ -394,7 +404,8 @@ def main() -> None:
             import zstandard as zstd
             raw_bytes = path.read_bytes()
             maybe_train_dict(raw_bytes)
-            c = zstd.ZstdCompressor(level=args.zstd_level, dict_data=zstd_dict)
+            c = zstd.ZstdCompressor(level=args.zstd_level, dict_data=zstd_dict,
+                                    threads=args.zstd_threads)
             comp = c.compress(raw_bytes)
             path.write_bytes(comp)
             os.rename(path, OUT / (fname + ".zst"))

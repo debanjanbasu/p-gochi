@@ -436,6 +436,53 @@ def decode_nvfp4_experts(codes_u8: torch.Tensor,
     return vals * scales * global_scale
 
 
+def decode_nvfp4_experts_batched(codes_u8: torch.Tensor,
+                                 block_scale: torch.Tensor,
+                                 amax: torch.Tensor,
+                                 denominator: float = NVFP4_DENOMINATOR,
+                                 batch: int = 8) -> torch.Tensor:
+    """Decode NVFP4-packed expert weights in bounded-memory batches.
+
+    `decode_nvfp4_experts` materializes the whole bank at once: for
+    Inkling-2-Mini that is 128 x 2304 x 2304 float32 = 2.7 GB for the
+    result plus 5.4 GB for the lo/hi/stack intermediates -- a ~13 GB peak
+    on a 13 GB Kaggle T4, which swaps or OOMs.
+
+    Decoding a few experts at a time keeps the peak at a few hundred MB
+    with identical results (each expert is independent).
+    """
+    e = codes_u8.shape[0]
+    out = []
+    for start in range(0, e, batch):
+        stop = min(start + batch, e)
+        out.append(decode_nvfp4_experts(
+            codes_u8[start:stop],
+            block_scale[start:stop],
+            amax[start:stop],
+            denominator,
+        ))
+    return torch.cat(out, dim=0)
+
+
+def decode_nvfp4_expert(codes_u8: torch.Tensor,
+                        block_scale: torch.Tensor,
+                        amax: torch.Tensor,
+                        denominator: float = NVFP4_DENOMINATOR) -> torch.Tensor:
+    """Decode ONE NVFP4 expert: [rows, cols//2] codes -> [rows, cols] float32.
+
+    Decoding expert-by-expert keeps the peak at ~21 MB per expert instead
+    of the ~13 GB that materializing a whole 128-expert bank costs.  The
+    compressor encodes each expert straight after decoding it, so it never
+    needs more than one decoded expert at a time.
+    """
+    return decode_nvfp4_experts(
+        codes_u8.unsqueeze(0),
+        block_scale.unsqueeze(0),
+        amax.reshape(1),
+        denominator,
+    )[0]
+
+
 def decode_mxfp8_experts(weights_f8: torch.Tensor,
                          scale_u8: torch.Tensor) -> torch.Tensor:
     """Decode MXFP8 expert weights.
@@ -1294,7 +1341,8 @@ def compress_mtp_drafter(args) -> None:
             log(f"could not load the trained dictionary for the MTP head "
                 f"({exc!r}); compressing it without one")
             mtp_dict = None
-    c = zstd.ZstdCompressor(level=args.zstd_level, dict_data=mtp_dict)
+    c = zstd.ZstdCompressor(level=args.zstd_level, dict_data=mtp_dict,
+                            threads=args.zstd_threads)
     comp = c.compress(raw_path.read_bytes())
     (OUT / "mtp.safetensors.zst").write_bytes(comp)
     raw_path.unlink()
@@ -1327,7 +1375,16 @@ def main() -> None:
     ap.add_argument("--max_chunk_elems", type=int, default=48_000_000)
     ap.add_argument("--max_shard_bytes", type=int, default=4_000_000_000)
     ap.add_argument("--keep_source", action="store_true")
-    ap.add_argument("--zstd_level", type=int, default=22)
+    ap.add_argument("--zstd_level", type=int, default=19,
+                    help="zstd level. 19 single-threaded is both smaller and "
+                         "faster than 22 for the v5 byte layout (measured: "
+                         "226.8 MB in 531 s versus 237.7 MB in 838 s on the "
+                         "real w13 expert shard; see FRONTIER.md)")
+    ap.add_argument("--zstd_threads", type=int, default=1,
+                    help="zstd worker threads.  More threads raise the window "
+                         "size and find LESS redundancy in the expert codes "
+                         "(level 19: 238.8 MB with 4 threads versus 226.8 MB "
+                         "with 1), so the default is 1")
     ap.add_argument("--no_zstd", action="store_true")
     ap.add_argument("--train_zstd_dict", action="store_true",
                     help="train a zstd dictionary on the first shards and reuse it")
@@ -1341,7 +1398,8 @@ def main() -> None:
     from safetensors.torch import save_file
 
     from quantize import enc_intn, dec_intn, cosine
-    from inkling_dequant import decode_mxfp8_experts, decode_nvfp4_experts, expert_tensor_kind
+    from inkling_dequant import (decode_mxfp8_experts, decode_nvfp4_expert,
+                                 expert_tensor_kind)
     from nvfp4 import encode_nvfp4
     from residual import encode_residual
 
@@ -1471,7 +1529,8 @@ def main() -> None:
             import zstandard as zstd
             raw_bytes = path.read_bytes()
             maybe_train_dict(raw_bytes)
-            c = zstd.ZstdCompressor(level=args.zstd_level, dict_data=zstd_dict)
+            c = zstd.ZstdCompressor(level=args.zstd_level, dict_data=zstd_dict,
+                                    threads=args.zstd_threads)
             comp = c.compress(raw_bytes)
             path.write_bytes(comp)
             os.rename(path, OUT / (fname + ".zst"))
@@ -1591,11 +1650,26 @@ def main() -> None:
                         src_s = f.get_tensor(sname)
                         src_a = f.get_tensor(aname)
                         denom = float(f.get_tensor(dname).reshape(-1)[0])
-                        decoded = decode_nvfp4_experts(src_w, src_s, src_a, denom)
+                        # Decode ONE expert at a time.  Decoding the whole
+                        # bank costs a ~13 GB peak (2.7 GB result + 5.4 GB
+                        # lo/hi/stack intermediates) on a 13 GB Kaggle T4,
+                        # which swaps or OOMs; per-expert peaks at ~21 MB.
+                        # Each expert is independent, so results are identical.
+                        out_f, in_f = src_w.shape[1], src_w.shape[2] * 2
                         shard_state[f"{name}.denom"] = torch.tensor([denom], dtype=torch.float32)
+
+                        def decode_expert(eidx: int) -> torch.Tensor:
+                            return decode_nvfp4_expert(src_w[eidx], src_s[eidx],
+                                                      src_a[eidx], denom)
                     else:
-                        decoded = decode_mxfp8_experts(f.get_tensor(name), f.get_tensor(sname))
-                    out_f, in_f = decoded.shape[1], decoded.shape[2]
+                        src_w = f.get_tensor(name)
+                        src_s = f.get_tensor(sname)
+                        out_f, in_f = src_w.shape[1], src_w.shape[2]
+                        shard_state[f"{name}.denom"] = torch.tensor([0.0], dtype=torch.float32)
+
+                        def decode_expert(eidx: int) -> torch.Tensor:
+                            return decode_mxfp8_experts(
+                                src_w[eidx:eidx + 1], src_s[eidx:eidx + 1])[0]
                     meta["expert_shape"] = [out_f, in_f]
                     meta["bits"] = bits
                     meta["group"] = group
@@ -1614,7 +1688,7 @@ def main() -> None:
                     hist = defaultdict(int)
                     code_shard_bytes: list[bytes] = []
                     for eidx in range(n_exp):
-                        w = decoded[eidx].to(torch.float32)
+                        w = decode_expert(eidx).to(torch.float32)
                         parts = enc_intn(w, bits, group, layout=args.code_layout)
                         q = dec_intn(parts, out_f, in_f, layout=args.code_layout)
                         cos = cosine(w, q)
@@ -1650,7 +1724,6 @@ def main() -> None:
                     manifest["totals"]["n_expert_tensors"] += 1
                     manifest["totals"]["n_expert_slices"] += n_exp
                     manifest["totals"]["cos_min"] = min(manifest["totals"]["cos_min"], meta["cos_min"])
-                    del decoded
                     log(f"  {name}: codecs={dict(hist)} cos_min={meta['cos_min']:.4f} "
                         f"cos_mean={meta['cos_mean']:.4f}")
 
@@ -1693,7 +1766,8 @@ def _kernel_main() -> None:
         "--expert_group", "128",
         "--code_layout", "byte",
         "--residual_rank", "16",
-        "--zstd_level", "22",
+        "--zstd_level", "19",
+        "--zstd_threads", "1",
         "--train_zstd_dict",
     ]
     try:
