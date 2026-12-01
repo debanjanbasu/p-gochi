@@ -24,20 +24,28 @@ use crate::model::{
 use crate::weights::{dense_nvfp4, ExpertBank, WeightRef};
 
 /// A `Project` backed by a borrowed artifact weight.
-struct ArtProject<'a>(WeightRef<'a>);
+struct ArtProject<'a> {
+    w: WeightRef<'a>,
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    gpu: Option<Arc<crate::gpu::GpuHandle>>,
+}
 
 impl<'a> Project for ArtProject<'a> {
     fn rows(&self) -> usize {
-        self.0.rows()
+        self.w.rows()
     }
     fn cols(&self) -> usize {
-        self.0.cols()
+        self.w.cols()
     }
     fn project(&self, x: &[f32]) -> Vec<f32> {
-        self.0.matvec(x)
+        #[cfg(all(feature = "metal", target_vendor = "apple"))]
+        if let Some(gpu) = &self.gpu {
+            return self.w.matvec_gpu(gpu, x);
+        }
+        self.w.matvec(x)
     }
     fn row(&self, i: usize) -> Vec<f32> {
-        match &self.0 {
+        match &self.w {
             WeightRef::Nvfp4(w) => {
                 let mut r = vec![0.0; w.cols];
                 w.decode_row(i, &mut r);
@@ -66,6 +74,8 @@ struct BankExperts<'a> {
     bank13: ExpertBank<'a>,
     bank2: ExpertBank<'a>,
     intermediate: usize,
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    gpu: Option<Arc<crate::gpu::GpuHandle>>,
 }
 
 impl<'a> Experts for BankExperts<'a> {
@@ -73,6 +83,13 @@ impl<'a> Experts for BankExperts<'a> {
         self.bank13.experts
     }
     fn gate_up(&self, e: usize, x: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        #[cfg(all(feature = "metal", target_vendor = "apple"))]
+        let z = if let Some(gpu) = &self.gpu {
+            self.bank13.matvec_gpu(e, x, gpu).expect("expert w13")
+        } else {
+            self.bank13.matvec(e, x).expect("expert w13")
+        };
+        #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
         let z = self.bank13.matvec(e, x).expect("expert w13");
         let i = self.intermediate;
         // Raw rows are interleaved gate[0], up[0], gate[1], up[1], ...
@@ -81,6 +98,10 @@ impl<'a> Experts for BankExperts<'a> {
         (gate, up)
     }
     fn down(&self, e: usize, h: &[f32]) -> Vec<f32> {
+        #[cfg(all(feature = "metal", target_vendor = "apple"))]
+        if let Some(gpu) = &self.gpu {
+            return self.bank2.matvec_gpu(e, h, gpu).expect("expert w2");
+        }
         self.bank2.matvec(e, h).expect("expert w2")
     }
 }
@@ -106,7 +127,14 @@ fn small_mat(a: &HybridArtifact, name: &str) -> Result<DenseMat> {
 }
 
 /// A projectable weight: NVFP4 dense matrix, or small verbatim matrix.
-fn proj<'a>(a: &'a HybridArtifact, name: &str) -> Result<Box<dyn Project + 'a>> {
+/// When a Metal handle is supplied (feature `metal`), NVFP4 matrices keep it
+/// and dispatch their projections on the GPU.
+#[cfg(all(feature = "metal", target_vendor = "apple"))]
+fn proj<'a>(
+    a: &'a HybridArtifact,
+    name: &str,
+    gpu: Option<&Arc<crate::gpu::GpuHandle>>,
+) -> Result<Box<dyn Project + 'a>> {
     if std::env::var("GOCHI_DBG").is_ok() { eprintln!("proj {name} kind={:?}", a.kind(name)); }
     // Dense NVFP4 matrices are keyed by their source name in the manifest, with
     // pieces at `<name>.weight` etc. Verbatim tensors sit under the plain name.
@@ -114,7 +142,22 @@ fn proj<'a>(a: &'a HybridArtifact, name: &str) -> Result<Box<dyn Project + 'a>> 
     // `name` with a trailing `.weight` stripped.
     if a.kind(name) == Some("matrix2d") {
         let w = dense_nvfp4(a, name)?;
-        Ok(Box::new(ArtProject(WeightRef::Nvfp4(w))))
+        Ok(Box::new(ArtProject {
+            w: WeightRef::Nvfp4(w),
+            gpu: gpu.cloned(),
+        }))
+    } else {
+        Ok(Box::new(small_mat(a, name)?))
+    }
+}
+
+/// Non-Apple / non-metal build: no GPU handle exists.
+#[cfg(not(all(feature = "metal", target_vendor = "apple")))]
+fn proj<'a>(a: &'a HybridArtifact, name: &str) -> Result<Box<dyn Project + 'a>> {
+    if std::env::var("GOCHI_DBG").is_ok() { eprintln!("proj {name} kind={:?}", a.kind(name)); }
+    if a.kind(name) == Some("matrix2d") {
+        let w = dense_nvfp4(a, name)?;
+        Ok(Box::new(ArtProject { w: WeightRef::Nvfp4(w) }))
     } else {
         Ok(Box::new(small_mat(a, name)?))
     }
@@ -124,6 +167,36 @@ fn opt_vec(a: &HybridArtifact, name: &str) -> Result<Option<Vec<f32>>> {
     Ok(if a.contains(name) { Some(small_vec(a, name)?) } else { None })
 }
 
+#[cfg(all(feature = "metal", target_vendor = "apple"))]
+fn conv_w<'a>(
+    a: &'a HybridArtifact,
+    base: &str,
+    channels: usize,
+    k: usize,
+    dynamic: bool,
+    gpu: Option<&Arc<crate::gpu::GpuHandle>>,
+) -> Result<ConvW<'a>> {
+    if dynamic {
+        Ok(ConvW {
+            taps: Vec::new(),
+            channels,
+            k,
+            static_w: Some(small_vec(a, &format!("{base}.static_w"))?),
+            weight_proj: Some(proj(a, &format!("{base}.weight_proj"), gpu)?),
+        })
+    } else {
+        Ok(ConvW {
+            taps: small_vec(a, &format!("{base}.weight"))?,
+            channels,
+            k,
+            static_w: None,
+            weight_proj: None,
+        })
+    }
+}
+
+/// Non-metal build: no GPU handle exists.
+#[cfg(not(all(feature = "metal", target_vendor = "apple")))]
 fn conv_w<'a>(a: &'a HybridArtifact, base: &str, channels: usize, k: usize, dynamic: bool) -> Result<ConvW<'a>> {
     if dynamic {
         Ok(ConvW {
@@ -147,6 +220,40 @@ fn conv_w<'a>(a: &'a HybridArtifact, base: &str, channels: usize, k: usize, dyna
 /// Load the whole text stack from an already-open artifact. The returned model
 /// borrows the artifact, so the caller keeps the artifact alive.
 pub fn load_artifact<'a>(a: &'a HybridArtifact) -> Result<Model<'a>> {
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    {
+        load_artifact_impl(a, None)
+    }
+    #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
+    {
+        load_artifact_impl(a)
+    }
+}
+
+/// Load the whole text stack, optionally dispatching quantized projections and
+/// expert matvecs through a Metal handle (feature `metal`, Apple only).
+/// `gpu == None` is exactly [`load_artifact`]: every matvec stays on the CPU.
+#[cfg(all(feature = "metal", target_vendor = "apple"))]
+pub fn load_artifact_with<'a>(
+    a: &'a HybridArtifact,
+    gpu: Option<Arc<crate::gpu::GpuHandle>>,
+) -> Result<Model<'a>> {
+    load_artifact_impl(a, gpu)
+}
+
+/// Non-metal build: the GPU parameter does not exist.
+#[cfg(not(all(feature = "metal", target_vendor = "apple")))]
+pub fn load_artifact_with<'a>(a: &'a HybridArtifact) -> Result<Model<'a>> {
+    load_artifact_impl(a)
+}
+
+fn load_artifact_impl<'a>(
+    a: &'a HybridArtifact,
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    gpu: Option<Arc<crate::gpu::GpuHandle>>,
+) -> Result<Model<'a>> {
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    let gpu_ref = gpu.as_ref();
     let cfg: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(a.dir.join("config.json"))
             .map_err(|e| Error::Io { path: a.dir.join("config.json"), source: e })?,
@@ -158,8 +265,16 @@ pub fn load_artifact<'a>(a: &'a HybridArtifact) -> Result<Model<'a>> {
     for i in 0..d.layers {
         let p = l(i);
         let full = d.is_full(i);
-        let k_conv = conv_w(a, &format!("{p}.attn.k_sconv"), d.kv_dim(), d.conv_k, full)?;
-        let v_conv = conv_w(a, &format!("{p}.attn.v_sconv"), d.kv_dim(), d.conv_k, full)?;
+        #[cfg(all(feature = "metal", target_vendor = "apple"))]
+        let (k_conv, v_conv) = (
+            conv_w(a, &format!("{p}.attn.k_sconv"), d.kv_dim(), d.conv_k, full, gpu_ref)?,
+            conv_w(a, &format!("{p}.attn.v_sconv"), d.kv_dim(), d.conv_k, full, gpu_ref)?,
+        );
+        #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
+        let (k_conv, v_conv) = (
+            conv_w(a, &format!("{p}.attn.k_sconv"), d.kv_dim(), d.conv_k, full)?,
+            conv_w(a, &format!("{p}.attn.v_sconv"), d.kv_dim(), d.conv_k, full)?,
+        );
         let controllers = if i >= d.core_start && i < d.core_end {
             let mut c = Vec::new();
             for g in ["attn", "k", "v", "mlp"] {
@@ -186,16 +301,22 @@ pub fn load_artifact<'a>(a: &'a HybridArtifact) -> Result<Model<'a>> {
             bank13: ExpertBank::load(a, &format!("{p}.mlp.experts.w13_weight"))?,
             bank2: ExpertBank::load(a, &format!("{p}.mlp.experts.w2_weight"))?,
             intermediate: d.intermediate,
+            #[cfg(all(feature = "metal", target_vendor = "apple"))]
+            gpu: gpu.clone(),
         });
+        #[cfg(all(feature = "metal", target_vendor = "apple"))]
+        let proj_at_layer = |name: &str| proj(a, name, gpu_ref);
+        #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
+        let proj_at_layer = |name: &str| proj(a, name);
         layers.push(LayerW {
-            wq: proj(a, &format!("{p}.attn.wq_du.weight")).map_err(|e| { eprintln!("WQ at layer {i}: {e}"); e })?,
-            wk: proj(a, &format!("{p}.attn.wk_dv.weight"))?,
-            wv: proj(a, &format!("{p}.attn.wv_dv.weight"))?,
-            wo: proj(a, &format!("{p}.attn.wo_ud.weight"))?,
-            wr: proj(a, &format!("{p}.attn.wr_du.weight"))?,
-            gate_attn: proj(a, &format!("{p}.attn.gate_attn.weight"))?,
-            sink: proj(a, &format!("{p}.attn.attn_sink_proj.weight"))?,
-            router: proj(a, &format!("{p}.mlp.gate.weight"))?,
+            wq: proj_at_layer(&format!("{p}.attn.wq_du.weight")).map_err(|e| { eprintln!("WQ at layer {i}: {e}"); e })?,
+            wk: proj_at_layer(&format!("{p}.attn.wk_dv.weight"))?,
+            wv: proj_at_layer(&format!("{p}.attn.wv_dv.weight"))?,
+            wo: proj_at_layer(&format!("{p}.attn.wo_ud.weight"))?,
+            wr: proj_at_layer(&format!("{p}.attn.wr_du.weight"))?,
+            gate_attn: proj_at_layer(&format!("{p}.attn.gate_attn.weight"))?,
+            sink: proj_at_layer(&format!("{p}.attn.attn_sink_proj.weight"))?,
+            router: proj_at_layer(&format!("{p}.mlp.gate.weight"))?,
             q_scale: small_vec(a, &format!("{p}.attn.q_l2_clip.scale"))?,
             rel_scale: small_vec(a, &format!("{p}.attn.rel_l2_clip.scale"))?,
             rel_proj: small_vec(a, &format!("{p}.attn.rel_logits_proj.proj"))?,
@@ -234,6 +355,28 @@ pub fn load_artifact<'a>(a: &'a HybridArtifact) -> Result<Model<'a>> {
         message_queries.push(q);
     }
 
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    let model = Model {
+        schedule: d.schedule(),
+        state: d.schedule().iter().map(|_| VisitState {
+            kv: crate::kv::LayerKv::new(d.kv_dim()),
+            conv: Default::default(),
+        }).collect(),
+        position: 0,
+        dims: d.clone(),
+        layers,
+        embed: proj(a, "model.llm.embed.weight", gpu_ref)?,
+        embed_norm: small_vec(a, "model.llm.embed_norm.weight")?,
+        unembed: proj(a, "model.llm.unembed.weight", gpu_ref)?,
+        final_norm: small_vec(a, "model.llm.norm.weight")?,
+        output_query: small_vec(a, "model.llm.attn_res.output_query")?,
+        message_queries,
+        gpu,
+        attached: None,
+        last_pred: None,
+        last_hidden: None,
+    };
+    #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
     let model = Model {
         schedule: d.schedule(),
         state: d.schedule().iter().map(|_| VisitState {
@@ -249,6 +392,9 @@ pub fn load_artifact<'a>(a: &'a HybridArtifact) -> Result<Model<'a>> {
         final_norm: small_vec(a, "model.llm.norm.weight")?,
         output_query: small_vec(a, "model.llm.attn_res.output_query")?,
         message_queries,
+        attached: None,
+        last_pred: None,
+        last_hidden: None,
     };
     Ok(model)
 }

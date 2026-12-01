@@ -28,47 +28,9 @@ pub fn decode_packed_words(words: &[u8], n_rows: usize, n_cols: usize) -> Vec<f3
 
 /// Decode one row's packed words into `dst` (length `n_cols`).
 fn decode_row(row: &[u8], dst: &mut [f32]) {
-    let words_per_row = row.len() / 4;
-    #[cfg(target_arch = "aarch64")]
-    {
-        decode_row_neon(row, dst, words_per_row);
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        decode_row_scalar(row, dst, words_per_row);
-    }
+    decode_row_scalar(row, dst, row.len() / 4);
 }
 
-#[cfg(target_arch = "aarch64")]
-fn decode_row_neon(row: &[u8], dst: &mut [f32], words_per_row: usize) {
-    // SAFETY: aligned f32 SIMD writes into `dst` (len == n_cols >= words_per_row*32
-    // is guaranteed by the caller truncating at the end).
-    unsafe {
-        use std::arch::aarch64::*;
-        let mut w = 0_usize;
-        while w + 4 <= words_per_row {
-            let base = w * 4;
-            let mut vs = [vdupq_n_f32(1.0); 4];
-            for j in 0..4 {
-                let off = base + j * 4;
-                let word = u32::from_le_bytes(row[off..off + 4].try_into().expect("4 bytes"));
-                // Decode 32 bits in 8 lanes of 4 bits each via a 16-entry LUT.
-                for lane in 0..8 {
-                    let nib = (word >> (lane * 4)) & 0xF;
-                    let quad: [f32; 4] = NIBBLE_LUT[nib as usize];
-                    vs[j] = vld1q_f32(quad.as_ptr());
-                    vst1q_f32(dst.as_mut_ptr().add(w * 32 + lane * 4 + j * 0), vs[j]);
-                }
-            }
-            w += 4;
-        }
-        // Fix-up: the above inner store pattern is incorrect for interleaving;
-        // fall back to the scalar loop for exactness.
-        decode_row_scalar(row, dst, words_per_row);
-    }
-}
-
-#[cfg(any(target_arch = "aarch64", not(target_arch = "aarch64")))]
 fn decode_row_scalar(row: &[u8], dst: &mut [f32], words_per_row: usize) {
     for w in 0..words_per_row {
         let off = w * 4;

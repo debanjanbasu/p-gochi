@@ -388,6 +388,28 @@ impl<'a> LoraProject<'a> {
         }
     }
 
+    /// Consume the wrapper and return the base projection plus the adapter
+    /// bookkeeping. Used by [`unwrap_project`] to invert [`wrap_project`].
+    pub fn into_inner(self) -> (Box<dyn Project + 'a>, Arc<LoraAdapter>, usize) {
+        (self.inner, self.adapter, self.target_index)
+    }
+
+    /// Try to recover a `LoraProject` from a boxed `dyn Project`. On failure
+    /// the original box is returned back so the caller can restore it.
+    fn try_from_boxed(boxed: Box<dyn Project + 'a>) -> Result<Self, Box<dyn Project + 'a>> {
+        // `Project` has no `Any`, so identify the wrapper through the private
+        // marker: only LoraProject answers true to `is_lora_wrapper`.
+        if boxed.is_lora_wrapper() {
+            // SAFETY: `is_lora_wrapper` is overridden to `true` only by
+            // `LoraProject`, so the fat pointer's data pointer really is a
+            // `LoraProject`; reconstruct the typed box from the raw parts.
+            let raw = Box::into_raw(boxed);
+            // SAFETY: raw points to a LoraProject (see above).
+            Ok(unsafe { *Box::from_raw(raw as *mut LoraProject<'a>) })
+        } else {
+            Err(boxed)
+        }
+    }
     fn target(&self) -> &LoraTarget {
         &self.adapter.targets[self.target_index]
     }
@@ -445,6 +467,11 @@ impl Project for LoraProject<'_> {
         }
         out
     }
+
+    #[inline]
+    fn is_lora_wrapper(&self) -> bool {
+        true
+    }
 }
 
 /// Replace a projection with a LoRA-wrapped projection while preserving its
@@ -461,6 +488,29 @@ pub(crate) fn wrap_project<'a>(
     });
     let inner = std::mem::replace(project, placeholder);
     *project = Box::new(LoraProject::new(inner, adapter, target_index));
+}
+
+/// Inverse of [`wrap_project`]: if `project` is a [`LoraProject`], replace it
+/// with its base projection and return the base. When the box holds anything
+/// else it is left untouched and `None` is returned.
+pub(crate) fn unwrap_project<'a>(project: &mut Box<dyn Project + 'a>) -> Option<Box<dyn Project + 'a>> {
+    let placeholder: Box<dyn Project + 'a> = Box::new(DenseMat {
+        rows: 0,
+        cols: 0,
+        data: Vec::new(),
+    });
+    let taken = std::mem::replace(project, placeholder);
+    match LoraProject::try_from_boxed(taken) {
+        Ok(lora) => {
+            let (inner, _adapter, _target_index) = lora.into_inner();
+            Some(inner)
+        }
+        Err(not_a_wrapper) => {
+            // Not a wrapper: restore the original box untouched.
+            *project = not_a_wrapper;
+            None
+        }
+    }
 }
 
 #[cfg(test)]

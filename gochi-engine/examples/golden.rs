@@ -139,6 +139,11 @@ fn main() {
         final_norm: f32_vec(&a, "model.norm.weight"),
         output_query: f32_vec(&a, "model.final_input.query"),
         message_queries,
+        #[cfg(all(feature = "metal", target_vendor = "apple"))]
+        gpu: None,
+        attached: None,
+        last_pred: None,
+        last_hidden: None,
     };
 
     // Reference inputs/logits.
@@ -152,7 +157,7 @@ fn main() {
     // per-visit diagnostics for token 0
     {
         let toks: Vec<u32> = ids.clone();
-        let mut dbg = Model { schedule: model.schedule.clone(), state: model.state.iter().map(|_| VisitState{ kv: gochi_engine::kv::LayerKv::new(model.dims.kv_dim()), conv: Default::default() }).collect(), position: 0, dims: model.dims.clone(), layers: Vec::new(), embed: Box::new(DenseMat{rows:0,cols:0,data:vec![]}), embed_norm: model.embed_norm.clone(), unembed: Box::new(DenseMat{rows:0,cols:0,data:vec![]}), final_norm: model.final_norm.clone(), output_query: model.output_query.clone(), message_queries: model.message_queries.clone() };
+        let mut dbg = Model { schedule: model.schedule.clone(), state: model.state.iter().map(|_| VisitState{ kv: gochi_engine::kv::LayerKv::new(model.dims.kv_dim()), conv: Default::default() }).collect(), position: 0, dims: model.dims.clone(), layers: Vec::new(), embed: Box::new(DenseMat{rows:0,cols:0,data:vec![]}), embed_norm: model.embed_norm.clone(), unembed: Box::new(DenseMat{rows:0,cols:0,data:vec![]}), final_norm: model.final_norm.clone(), output_query: model.output_query.clone(), message_queries: model.message_queries.clone(), #[cfg(all(feature = "metal", target_vendor = "apple"))] gpu: None, attached: None, last_pred: None, last_hidden: None };
         let _ = &mut dbg;
     }
     let mut max_diff = 0.0_f32;

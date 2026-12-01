@@ -106,4 +106,36 @@ mod tests {
         assert!(reg.resolve("jev", &["inkling"]).unwrap().is_some());
         assert!(reg.resolve("nope", &["inkling"]).is_err());
     }
+    #[test]
+    fn scan_picks_adapter_dirs_only() {
+        let root = std::env::temp_dir().join(format!(
+            "gochi-adapter-scan-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let jev = root.join("jev");
+        let other = root.join("other");
+        let not_adapter = root.join("notes");
+        std::fs::create_dir_all(&jev).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&not_adapter).unwrap();
+        std::fs::write(jev.join("adapter.json"), "{}").unwrap();
+        std::fs::write(other.join("adapter.json"), "{}").unwrap();
+        std::fs::write(not_adapter.join("readme.txt"), "hi").unwrap();
+
+        let reg = AdapterRegistry::scan(&root).unwrap();
+        let mut names = reg.names();
+        names.sort_unstable();
+        assert_eq!(names, ["jev", "other"]);
+        assert_eq!(reg.get("jev").unwrap().dir, jev);
+        assert!(reg.get("notes").is_none());
+        assert!(reg.resolve("jev", &["inkling"]).unwrap().is_some());
+        assert!(reg.resolve("inkling", &["inkling"]).unwrap().is_none());
+        assert!(reg.resolve("notes", &["inkling"]).is_err());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

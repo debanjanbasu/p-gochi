@@ -100,6 +100,17 @@ impl<'a> WeightRef<'a> {
         }
     }
 
+    /// `y = W^T x` on Metal when `gpu` is a live handle, else on the CPU.
+    ///
+    /// Quantized variants (intN, NVFP4) dispatch through the device kernels
+    /// and fall back to [`WeightRef::matvec`] on any kernel error; verbatim
+    /// BF16/F32 matrices always use the CPU path.
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    #[must_use]
+    pub fn matvec_gpu(&self, gpu: &crate::gpu::GpuHandle, x: &[f32]) -> Vec<f32> {
+        gpu.matvec(self, x, || self.matvec(x))
+    }
+
     /// Materialize the matrix (golden tests and debugging only).
     #[must_use]
     pub fn to_dense(&self) -> Vec<f32> {
@@ -244,5 +255,17 @@ impl<'a> ExpertBank<'a> {
             total += self.artifact.bytes(&format!("{name}.bias"))?.len();
         }
         Ok(total)
+    }
+
+    /// `y = W_e^T x` for one expert, dispatched on Metal when `gpu` is given.
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    pub fn matvec_gpu(
+        &self,
+        e: usize,
+        x: &[f32],
+        gpu: &crate::gpu::GpuHandle,
+    ) -> Result<Vec<f32>> {
+        let w = self.expert(e)?;
+        Ok(w.matvec_gpu(gpu, x))
     }
 }

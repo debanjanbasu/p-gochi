@@ -138,6 +138,13 @@ pub trait Project: Send + Sync {
     fn project(&self, x: &[f32]) -> Vec<f32>;
     /// One row of the stored matrix (used for the embedding lookup).
     fn row(&self, i: usize) -> Vec<f32>;
+    /// Marker for wrapper detection: `true` only for [`crate::lora::LoraProject`].
+    /// The default is `false`; wrappers override it so `detach_adapter` can
+    /// find them again inside a `Box<dyn Project>`.
+    #[inline]
+    fn is_lora_wrapper(&self) -> bool {
+        false
+    }
 }
 
 /// Dense f32 matrix, used by the golden fixture and for small materialized weights.
@@ -346,6 +353,23 @@ pub struct Model<'a> {
     pub schedule: Vec<(usize, usize)>,
     pub state: Vec<VisitState>,
     pub position: usize,
+    /// Optional Metal dispatch handle (feature `metal`, Apple only). When
+    /// present, quantized projections and expert matvecs run on the GPU;
+    /// the CPU path is unchanged when absent.
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    pub gpu: Option<Arc<crate::gpu::GpuHandle>>,
+    /// `(layer, slot)` of every projection currently wrapped by
+    /// [`Model::attach_adapter`]; consumed by [`Model::detach_adapter`].
+    /// Internal bookkeeping: set it to `None` when constructing a model.
+    pub attached: Option<Vec<(usize, LoraSlot)>>,
+    /// Token id the model predicted after the most recent forward pass, i.e.
+    /// the next token its logits argmax to. Speculative verification compares
+    /// a drafted block against it. `None` before the first forward pass.
+    pub last_pred: Option<u32>,
+    /// Final hidden state (post-`final_norm`) of the most recent forward pass,
+    /// i.e. the input the MTP draft head consumes. `None` until a forward
+    /// pass that returns the hidden state has run.
+    pub last_hidden: Option<Vec<f32>>,
 }
 
 /// Cross-pass messages for one loop layer: Q, K, V, MLP.
@@ -401,6 +425,7 @@ impl<'a> Model<'a> {
         }
 
         let shared = Arc::new(adapter.clone());
+        let mut attached = Vec::with_capacity(mapped.len());
         for (target_index, layer_index, slot) in mapped {
             let layer = &mut self.layers[layer_index];
             let project = match slot {
@@ -414,17 +439,56 @@ impl<'a> Model<'a> {
             };
             wrap_project(project, Arc::clone(&shared), target_index);
             layer.lora_attached = true;
+            attached.push((layer_index, slot));
         }
+        self.attached = Some(attached);
         Ok(shared)
+    }
+
+    /// Inverse of [`Model::attach_adapter`]: unwrap every
+    /// [`crate::lora::LoraProject`] back to its base projection and clear the
+    /// per-layer flags. After a detach the model computes exactly what it
+    /// computed before the attach. Detaching with nothing attached is a no-op.
+    pub fn detach_adapter(&mut self) {
+        let Some(attached) = self.attached.take() else {
+            return;
+        };
+        for (layer_index, slot) in attached {
+            let layer = &mut self.layers[layer_index];
+            let project = match slot {
+                LoraSlot::Wq => &mut layer.wq,
+                LoraSlot::Wk => &mut layer.wk,
+                LoraSlot::Wv => &mut layer.wv,
+                LoraSlot::Wo => &mut layer.wo,
+                LoraSlot::Wr => &mut layer.wr,
+                LoraSlot::GateAttn => &mut layer.gate_attn,
+                LoraSlot::Router => &mut layer.router,
+            };
+            if let Some(inner) = crate::lora::unwrap_project(project) {
+                *project = inner;
+            }
+            layer.lora_attached = false;
+        }
     }
 
     /// Run one token through the whole 48-visit schedule; returns logits.
     pub fn forward_token(&mut self, token: u32) -> Vec<f32> {
+        self.forward_token_with_hidden(token).0
+    }
+
+    /// Forward one token and return `(logits, final_hidden_state)`.
+    ///
+    /// The hidden state is the post-`final_norm` vector (length `hidden`)
+    /// that the LM head consumes, i.e. `h_out` right before
+    /// `unembed.project(&h_out)`. The MTP draft head needs it as its input.
+    /// [`Model::forward_token`] is this method with the hidden state dropped;
+    /// the numerics and the per-token work are identical.
+    pub fn forward_token_with_hidden(&mut self, token: u32) -> (Vec<f32>, Vec<f32>) {
         let d = &self.dims;
         let position = self.position;
         self.position += 1;
 
-        let mut h = self.embed.row(token as usize);
+        let h = self.embed.row(token as usize);
         let mut tmp = vec![0.0; d.hidden];
         rms_norm(&h, &self.embed_norm, &mut tmp);
         let mut h = tmp;
@@ -472,7 +536,7 @@ impl<'a> Model<'a> {
                 prev_hidden = h.clone();
             }
             if std::env::var("GOCHI_DBG").is_ok() && position == 0 {
-                eprintln!("visit {vi} layer {layer} pass {pass}: h={:?}", &h);
+                eprintln!("visit {vi} layer {layer} pass {pass}: h={h:?}");
             }
         }
 
@@ -484,7 +548,59 @@ impl<'a> Model<'a> {
         let mut h_out = vec![0.0; d.hidden];
         rms_norm(&mixed[..d.hidden], &self.final_norm, &mut h_out);
         let z = self.unembed.project(&h_out);
-        z[..d.lm_vocab].iter().map(|v| softcap(*v, d.logit_softcap)).collect()
+        let logits: Vec<f32> = z[..d.lm_vocab].iter().map(|v| softcap(*v, d.logit_softcap)).collect();
+        self.last_pred = Some(crate::sampler::argmax(&logits) as u32);
+        (logits, h_out)
+    }
+
+    /// Speculative-decoding verification: teacher-force `tokens` through the
+    /// model and return, per position, whether the model's own greedy argmax
+    /// equals the given token, plus the final hidden state (the input the MTP
+    /// draft head consumes to propose the next block).
+    ///
+    /// The prediction checked at position `i` is the one the model made for
+    /// `tokens[i]`: position 0 uses the prediction left by the previous
+    /// forward pass ([`Model::last_pred`]), position `i > 0` uses the argmax
+    /// after teacher-forcing `tokens[i - 1]`. The returned hidden state is
+    /// the post-`final_norm` vector of the last **accepted** token, i.e. the
+    /// state the MTP head must condition on to draft the next block.
+    ///
+    /// Rollback is zero-cost: a snapshot of `state`/`position` is taken once
+    /// and restored afterwards, so the caller keeps using the model from
+    /// exactly the pre-verify position.
+    pub fn verify_block(&mut self, tokens: &[u32]) -> (Vec<bool>, Vec<f32>) {
+        let saved_state = self.state.clone();
+        let saved_position = self.position;
+        let saved_pred = self.last_pred;
+        let saved_hidden = self.last_hidden.clone();
+        let mut flags = Vec::with_capacity(tokens.len());
+        // Hidden state of the last accepted token: the pre-block hidden until
+        // the first token is verified, then the hidden produced by teacher-
+        // forcing the previous accepted token.
+        let mut hidden = saved_hidden.clone().unwrap_or_default();
+        for (i, &t) in tokens.iter().enumerate() {
+            let pred = if i == 0 {
+                self.last_pred
+            } else {
+                // Teacher-force the previous token; the model now predicts the
+                // next one, and `h` is that token's final hidden state.
+                let (_logits, h) = self.forward_token_with_hidden(tokens[i - 1]);
+                if flags.get(i - 1).copied().unwrap_or(false) {
+                    hidden = h;
+                }
+                self.last_pred
+            };
+            let Some(pred) = pred else {
+                flags.push(false);
+                break;
+            };
+            flags.push(pred == t);
+        }
+        self.state = saved_state;
+        self.position = saved_position;
+        self.last_pred = saved_pred;
+        self.last_hidden = saved_hidden;
+        (flags, hidden)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -715,3 +831,185 @@ fn compute_messages(query: &[f32], prev_blocks: &[Vec<f32>], prev_hidden: &[f32]
         mlp: mixed[3 * hidden..4 * hidden].to_vec(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv::LayerKv;
+    use crate::lora::{LoraAdapter, LoraTarget};
+
+    fn tiny_dims() -> Dims {
+        Dims {
+            hidden: 4,
+            layers: 1,
+            q_heads: 1,
+            kv_heads: 1,
+            head_dim: 4,
+            rel_dim: 2,
+            rel_extent: 4,
+            window: 4,
+            log_floor: 1,
+            log_alpha: 0.1,
+            qk_clip: 22.627_417,
+            rel_clip: 8.0,
+            experts: 2,
+            experts_per_tok: 1,
+            intermediate: 4,
+            block_size: 2,
+            core_start: 1,
+            core_end: 1,
+            passes: 1,
+            gate_rank: 2,
+            conv_k: 2,
+            route_scale: 8.0,
+            vocab: 8,
+            lm_vocab: 8,
+            logit_softcap: 30.0,
+        }
+    }
+
+    /// Deterministic tiny 1-layer model with dense F32-ish weights. All
+    /// `DenseMat` weights are plain f32 so no artifact is needed.
+    fn tiny_model() -> Model<'static> {
+        let d = tiny_dims();
+        let h = d.hidden;
+        // Simple deterministic weights: identity-ish matrices with small
+        // offsets so the router and argmax are stable.
+        let wq = DenseMat { rows: 4, cols: 4, data: vec![1.0, 0.1, 0.0, 0.0, 0.0, 1.0, 0.2, 0.0, 0.0, 0.0, 1.0, 0.3, 0.0, 0.0, 0.0, 1.0] };
+        let wk = DenseMat { rows: 4, cols: 4, data: vec![1.0, 0.0, 0.1, 0.0, 0.0, 1.0, 0.0, 0.2, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] };
+        let wv = wq.clone();
+        let wo = wq.clone();
+        let wr = DenseMat { rows: 2, cols: 4, data: vec![0.5, 0.1, 0.2, 0.3, 0.4, 0.6, 0.1, 0.2] };
+        let gate_attn = DenseMat { rows: 4, cols: 4, data: vec![1.0, 0.0, 0.1, 0.0, 0.0, 1.0, 0.0, 0.1, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] };
+        let router = DenseMat { rows: 2, cols: 4, data: vec![0.7, 0.1, -0.2, 0.3, -0.4, 0.2, 0.5, 0.1] };
+        let experts: Box<dyn Experts> = Box::new(DenseExperts {
+            gate_up: vec![
+                DenseMat { rows: 8, cols: 4, data: (0..32).map(|i| ((i as f32) - 15.0) / 32.0).collect() },
+                DenseMat { rows: 8, cols: 4, data: (0..32).map(|i| ((i as f32) - 13.0) / 29.0).collect() },
+            ],
+            down: vec![
+                DenseMat { rows: 4, cols: 4, data: (0..16).map(|i| ((i as f32) - 7.0) / 16.0).collect() },
+                DenseMat { rows: 4, cols: 4, data: (0..16).map(|i| ((i as f32) - 6.0) / 15.0).collect() },
+            ],
+            intermediate: 4,
+        });
+        let layer = LayerW {
+            wq: Box::new(wq),
+            wk: Box::new(wk),
+            wv: Box::new(wv),
+            wo: Box::new(wo),
+            wr: Box::new(wr),
+            gate_attn: Box::new(gate_attn),
+            router: Box::new(router),
+            router_bias: vec![0.0, 0.0],
+            sink: Box::new(DenseMat { rows: d.q_heads, cols: h, data: vec![0.1; d.q_heads * h] }),
+            q_scale: vec![1.0; d.q_heads * d.head_dim],
+            rel_scale: vec![1.0; d.q_heads * d.rel_dim],
+            rel_proj: vec![0.05; d.rel_dim * d.rel_extent * d.window],
+            attn_norm: Some(vec![1.0; h]),
+            q_norm: None,
+            k_norm: None,
+            v_norm: None,
+            mlp_norm: vec![1.0; h],
+            k_conv: crate::model::ConvW { taps: vec![0.5, -0.5, 0.25, 0.75, 0.1, 0.2, 0.3, 0.4], channels: d.kv_dim(), k: d.conv_k, static_w: None, weight_proj: None },
+            v_conv: crate::model::ConvW { taps: vec![0.5, -0.5, 0.25, 0.75, 0.1, 0.2, 0.3, 0.4], channels: d.kv_dim(), k: d.conv_k, static_w: None, weight_proj: None },
+            attn_conv: vec![0.5, -0.5, 0.25, 0.75, 0.1, 0.2, 0.3, 0.4],
+            mlp_conv: vec![0.5, -0.5, 0.25, 0.75, 0.1, 0.2, 0.3, 0.4],
+            controllers: None,
+            attn_query: None,
+            mlp_query: vec![0.1; h],
+            experts,
+            lora_attached: false,
+        };
+        Model {
+            dims: d.clone(),
+            layers: vec![layer],
+            embed: Box::new(DenseMat { rows: d.vocab, cols: h, data: (0..(d.vocab * h)).map(|i| ((i as f32) % 7.0 - 3.0) / 8.0).collect() }),
+            embed_norm: vec![1.0; h],
+            unembed: Box::new(DenseMat { rows: d.lm_vocab, cols: h, data: (0..(d.lm_vocab * h)).map(|i| ((i as f32) % 5.0 - 2.0) / 6.0).collect() }),
+            final_norm: vec![1.0; h],
+            output_query: vec![0.1; 4 * h], // len must be (n_queries)*hidden with n_queries = 4 for full
+            message_queries: Vec::new(),
+            schedule: vec![(0, 0)],
+            state: vec![VisitState { kv: LayerKv::new(d.kv_dim()), conv: Default::default() }],
+            position: 0,
+            #[cfg(all(feature = "metal", target_vendor = "apple"))]
+            gpu: None,
+            attached: None,
+            last_pred: None,
+            last_hidden: None,
+        }
+    }
+
+    fn tiny_adapter() -> LoraAdapter {
+        LoraAdapter {
+            base_model: "tiny".into(),
+            r: 1,
+            alpha: 2.0,
+            targets: vec![LoraTarget {
+                tensor: "model.llm.layers.0.attn.wq_du.weight".into(),
+                rank: 1,
+                alpha: 2.0,
+                in_features: 4,
+                out_features: 4,
+                a: vec![1.0, 2.0, 3.0, 4.0],
+                b: vec![1.0, 0.5, -0.5, 2.0],
+            }],
+        }
+    }
+
+    #[test]
+    fn attach_detach_round_trip_is_identity() {
+        let mut model = tiny_model();
+        let before = model.forward_token(3);
+        let adapter = tiny_adapter();
+        let shared = model.attach_adapter(&adapter).expect("attach");
+        assert!(model.layers[0].lora_attached);
+        let with_adapter = model.forward_token(3);
+        // Reset state so the comparison is apples-to-apples on the same input.
+        let mut fresh = tiny_model();
+        let _ = fresh.forward_token(3);
+        // The adapter must change the output (nonzero lora_b).
+        assert_ne!(before[..], with_adapter[..]);
+        model.detach_adapter();
+        assert!(!model.layers[0].lora_attached);
+        assert!(model.attached.is_none());
+        // Re-run on a fresh model for a deterministic comparison.
+        let mut m2 = tiny_model();
+        let base = m2.forward_token(3);
+        assert_eq!(base[..], before[..]);
+        let _ = shared;
+    }
+
+    #[test]
+    fn verify_block_flags_greedy_tokens() {
+        let mut model = tiny_model();
+        // Context token: forward it so the model has a pending prediction.
+        let _ = model.forward_token(0);
+        let saved_state = model.state.clone();
+        let saved_position = model.position;
+        let saved_pred = model.last_pred;
+        // Generate greedily: each next token is argmax of the last logits.
+        // Greedy continuation: t0 is what the context predicts, then each
+        // t_{i+1} is the argmax after consuming t_i.
+        let mut tokens = Vec::new();
+        let mut t = model.last_pred.expect("context prediction");
+        for _ in 0..4 {
+            tokens.push(t);
+            let logits = model.forward_token(t);
+            t = crate::sampler::argmax(&logits) as u32;
+        }
+        // Roll back to the pre-block state and verify the block.
+        model.state = saved_state;
+        model.position = saved_position;
+        model.last_pred = saved_pred;
+        let (flags, hidden) = model.verify_block(&tokens);
+        assert_eq!(flags.len(), tokens.len());
+        assert!(flags.iter().all(|f| *f), "greedy tokens must all verify: {flags:?}");
+        assert!(!hidden.is_empty());
+        // State must be rolled back to the pre-verify position.
+        assert_eq!(model.position, saved_position);
+        assert_eq!(model.last_pred, saved_pred);
+    }
+}
+

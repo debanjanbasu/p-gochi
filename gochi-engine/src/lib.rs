@@ -33,8 +33,10 @@ pub mod drafter;
 pub mod error;
 pub mod hybrid;
 pub mod inkling;
-pub mod jev;
 pub mod intn;
+#[cfg(all(feature = "metal", target_vendor = "apple"))]
+pub mod gpu;
+pub mod jev;
 pub mod kv;
 pub mod load_artifact;
 pub mod lora;

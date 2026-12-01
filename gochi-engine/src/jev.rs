@@ -39,6 +39,12 @@ pub enum QuestionType {
 }
 
 /// One question about the state.
+///
+/// Field order matters: the jev LoRA is trained with Python dicts whose keys
+/// are `type`, `instructions`, `criteria` in that order, and the trainer masks
+/// labels by token length. `serde_json` would sort these alphabetically
+/// (`criteria`, `instructions`, `type`) and break that alignment, so the
+/// question map is serialized manually in `render_prompt_parts`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Question {
     #[serde(rename = "type")]
@@ -47,6 +53,17 @@ pub struct Question {
     /// Choice: map of option -> description. Score: ordered list of levels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub criteria: Option<serde_json::Value>,
+}
+
+impl QuestionType {
+    /// The wire name, as the trainer spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QuestionType::Noul => "noul",
+            QuestionType::Choice => "choice",
+            QuestionType::Score => "score",
+        }
+    }
 }
 
 impl Question {
@@ -130,45 +147,120 @@ pub struct SystemOneResponse {
 }
 
 /// Instructions the decision model sees, verbatim.
-pub const SYSTEMONE_SYSTEM_PROMPT: &str = "\
-You are a decision model. Given a state and a set of questions about it, reply
-with exactly one JSON object mapping each question name to its answer, and
-nothing else. For a noul question answer {\"type\":\"noul\",\"noul\":<probability
-from 0 to 1>}. For a choice question answer {\"type\":\"choice\",\"choice\":\"<one
-option name>\",\"confidence\":<probability>,\"probabilities\":{\"<option>\":<probability>}}.
-For a score question answer {\"type\":\"score\",\"score\":<number>,\"confidence\":<probability>}.
-Use the question names exactly as given.";
+///
+/// Must stay byte-identical to `SYSTEM_PROMPT` in
+/// `kaggle/inkling-lora/train_lora.py`: the jev LoRA is trained with this
+/// text, and a mismatch shifts every label-mask position.
+pub const SYSTEMONE_SYSTEM_PROMPT: &str = "You are system-1, a fast decision engine. Given a state and a set of questions, answer every question as a single JSON object and nothing else.";
 
 /// Render a request into the prompt the decision model sees.
+///
+/// This is the canonical `/v1/systemone` prompt and must stay byte-identical
+/// to `SYSTEMONE_TEMPLATE` in `kaggle/inkling-lora/train_lora.py` (see
+/// `kaggle/inkling-lora/systemone_template.txt`).
 #[must_use]
 pub fn render_prompt(request: &SystemOneRequest) -> String {
+    render_prompt_parts(&request.state_text(), &request.questions)
+}
+
+/// Render the canonical prompt from raw question JSON.
+///
+/// Question names are emitted in sorted order. The trainer uses `q1..q4`
+/// names, which are already sorted, so the training prompt and the served
+/// prompt agree byte-for-byte; sorting also makes the server's output
+/// independent of the order the client happened to send.
+#[must_use]
+pub fn render_prompt_parts(state_text: &str, questions: &BTreeMap<String, Question>) -> String {
+    // Render the questions object by hand so each question's fields appear in
+    // the trainer's order (type, instructions, criteria). `serde_json` would
+    // sort them alphabetically and shift every label-mask position.
+    let mut questions_json = String::from("{");
+    for (index, (name, question)) in questions.iter().enumerate() {
+        if index > 0 {
+            questions_json.push_str(", ");
+        }
+        write_python_string(name, &mut questions_json);
+        questions_json.push_str(": {");
+        questions_json.push_str("\"type\": ");
+        write_python_string(question.qtype.as_str(), &mut questions_json);
+        questions_json.push_str(", \"instructions\": ");
+        write_python_string(&question.instructions, &mut questions_json);
+        if let Some(criteria) = &question.criteria {
+            questions_json.push_str(", \"criteria\": ");
+            write_python_json(criteria, &mut questions_json);
+        }
+        questions_json.push('}');
+    }
+    questions_json.push('}');
     let mut out = String::new();
-    out.push_str("<|im_start|>system\n");
+    out.push_str("<|message_system|><|content_text|>");
     out.push_str(SYSTEMONE_SYSTEM_PROMPT);
-    out.push_str("<|im_end|>\n<|im_start|>user\nstate:\n");
-    out.push_str(&request.state_text());
-    out.push_str("\nquestions:\n");
-    for (name, question) in &request.questions {
-        out.push_str(&format!("- {name}: {}\n", question.instructions));
-        match (&question.qtype, &question.criteria) {
-            (QuestionType::Choice, Some(serde_json::Value::Object(map))) => {
-                for (option, description) in map {
-                    out.push_str(&format!("    option {option}: {description}\n"));
+    out.push_str("<|end_message|>\n<|message_user|><|content_text|>STATE:\n");
+    out.push_str(state_text);
+    out.push_str("\n\nQUESTIONS:\n");
+    out.push_str(&questions_json);
+    out.push_str("\n\nAnswer with a single JSON object.<|end_message|>\n<|message_model|><|content_text|>");
+    out
+}
+
+/// Format a JSON value exactly like Python's
+/// `json.dumps(obj, separators=(", ", ": "), ensure_ascii=False)`.
+///
+/// Two differences from `serde_json::to_string` matter here:
+/// * Python puts a space after `:` and `,`; serde_json does not.
+/// * serde_json sorts object keys alphabetically; Python preserves insertion
+///   order. The trainer masks labels by token length, so both the byte layout
+///   and the key order have to match the training prompt exactly.
+fn write_python_json(value: &serde_json::Value, out: &mut String) {
+    match value {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        serde_json::Value::Number(n) => out.push_str(&n.to_string()),
+        serde_json::Value::String(s) => write_python_string(s, out),
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
                 }
+                write_python_json(item, out);
             }
-            (QuestionType::Score, Some(serde_json::Value::Array(items))) => {
-                for (index, level) in items.iter().enumerate() {
-                    out.push_str(&format!("    level {index}: {level}\n"));
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            out.push('{');
+            for (index, (key, item)) in map.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
                 }
+                write_python_string(key, out);
+                out.push_str(": ");
+                write_python_json(item, out);
             }
-            (_, Some(other)) => {
-                out.push_str(&format!("    criteria: {other}\n"));
-            }
-            (_, None) => {}
+            out.push('}');
         }
     }
-    out.push_str("<|im_end|>\n<|im_start|>assistant\n{");
-    out
+}
+
+/// Write a JSON string the way Python does with `ensure_ascii=False`:
+/// non-ASCII characters are emitted literally, and only the characters JSON
+/// requires to be escaped are escaped.
+fn write_python_string(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 /// Parse the model's JSON reply into answers keyed by question name.
@@ -341,12 +433,52 @@ mod tests {
     }
 
     #[test]
-    fn prompt_mentions_state_and_questions() {
+    fn prompt_uses_the_canonical_template() {
         let prompt = render_prompt(&request());
         assert!(prompt.contains("I was charged twice."));
         assert!(prompt.contains("billing"));
-        assert!(prompt.contains("option billing"));
-        assert!(prompt.ends_with('{'));
+        assert!(prompt.starts_with("<|message_system|><|content_text|>You are system-1, a fast decision engine."));
+        assert!(prompt.ends_with("<|message_model|><|content_text|>"));
+        assert!(!prompt.ends_with('{'));
+    }
+
+    /// The jev LoRA is trained with Python's
+    /// `json.dumps(questions, separators=(", ", ": "), ensure_ascii=False)`,
+    /// so the server's rendering must be byte-identical. These expected bytes
+    /// are produced by that exact Python call (see
+    /// `kaggle/inkling-lora/train_lora.py::render_jev_prompt`).
+    #[test]
+    fn prompt_matches_the_python_rendering_byte_for_byte() {
+        let request = request();
+        let expected_questions = concat!(
+            r#"{"billing": {"type": "noul", "instructions": "Is this about billing?"}, "#,
+            r#""team": {"type": "choice", "instructions": "Which team?", "criteria": {"billing": "money", "tech": "bugs"}}, "#,
+            r#""urgency": {"type": "score", "instructions": "How urgent?", "criteria": ["Can wait", "Today"]}}"#
+        );
+        let expected = format!(
+            "<|message_system|><|content_text|>You are system-1, a fast decision engine. Given a state and a set of questions, answer every question as a single JSON object and nothing else.<|end_message|>\n<|message_user|><|content_text|>STATE:\nI was charged twice.\n\nQUESTIONS:\n{expected_questions}\n\nAnswer with a single JSON object.<|end_message|>\n<|message_model|><|content_text|>"
+        );
+        assert_eq!(render_prompt(&request), expected);
+    }
+
+    /// Python's `ensure_ascii=False` keeps non-ASCII characters literal;
+    /// serde_json escapes them. The trainer emits them raw, so the server
+    /// must too.
+    #[test]
+    fn prompt_keeps_non_ascii_literal() {
+        let questions = BTreeMap::from([(
+            "q1".to_string(),
+            Question {
+                qtype: QuestionType::Choice,
+                instructions: "Choix: café ☕".to_string(),
+                criteria: Some(serde_json::json!({"a": "ü"})),
+            },
+        )]);
+        let prompt = render_prompt_parts("état", &questions);
+        assert!(
+            prompt.contains(r#"{"q1": {"type": "choice", "instructions": "Choix: café ☕", "criteria": {"a": "ü"}}}"#),
+            "non-ASCII must stay literal, got: {prompt}"
+        );
     }
 
     #[test]

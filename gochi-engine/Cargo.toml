@@ -31,6 +31,10 @@ objc2-metal = { version = "0.3.2", optional = true }
 name = "bench_metal"
 required-features = ["metal"]
 
+[[example]]
+name = "ane_probe"
+required-features = []
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
