@@ -33,6 +33,7 @@ pub mod drafter;
 pub mod error;
 pub mod hybrid;
 pub mod inkling;
+pub mod jev;
 pub mod intn;
 pub mod kv;
 pub mod load_artifact;
