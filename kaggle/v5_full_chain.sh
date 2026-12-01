@@ -26,13 +26,20 @@ done
 # Wait for the quota to refresh before pushing.
 echo "==> waiting for the GPU quota"
 .venv/bin/python - <<'PY'
-import datetime, time
+import datetime, re, time
 from kaggle.api.kaggle_api_extended import KaggleApi
+
+def seconds(v):
+    # Kaggle returns "21834.771659.0s" -- a number with two fractional
+    # parts.  Take the leading numeric run.
+    m = re.search(r"\d+(?:\.\d+)?", str(v))
+    return float(m.group()) if m else 0.0
+
 api = KaggleApi(); api.authenticate()
 while True:
     q = api.quota_view().to_dict()
-    used = float(str(q["gpuQuota"]["timeUsed"]).rstrip("s"))
-    allowed = float(str(q["gpuQuota"]["totalTimeAllowed"]).rstrip("s"))
+    used = seconds(q["gpuQuota"]["timeUsed"])
+    allowed = seconds(q["gpuQuota"]["totalTimeAllowed"])
     if used < allowed:
         print(f"GPU quota available: {used/3600:.2f} h used of {allowed/3600:.1f} h")
         break
