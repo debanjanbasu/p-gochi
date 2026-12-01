@@ -86,6 +86,42 @@ def main() -> None:
     print(f"  codes {tuple(parts['codes'].shape)}  scale {tuple(parts['scale'].shape)}")
     print(f"  first 4 decoded: {expected['values'][0][:4]}")
 
+    # A second artifact, compressed the way compress.py does it: one zstd-22
+    # pass over the shard with a TRAINED dictionary, plus the raw dictionary
+    # bytes next to it.  This exercises the engine's dict decompression path
+    # (Decoder::with_dictionary) and the dictionary's raw-bytes on-disk form.
+    import zstandard as zstd
+
+    dict_dir = out / "with_dict"
+    dict_dir.mkdir(parents=True, exist_ok=True)
+    # train_dictionary needs at least 8 samples with enough total mass
+    samples = [
+        enc_intn(w, BITS, GROUP, layout="byte")["codes"]
+        .contiguous()
+        .view(torch.uint8)
+        .flatten()
+        .numpy()
+        .tobytes()
+        for _ in range(8)
+    ]
+    trained = zstd.train_dictionary(1 << 20, samples)
+    (dict_dir / "zstd.dict").write_bytes(trained.as_bytes())
+
+    raw_path = dict_dir / "hybrid-00001.safetensors"
+    save_file(tensors, str(raw_path))
+    raw = raw_path.read_bytes()
+    comp = zstd.ZstdCompressor(level=22, dict_data=trained).compress(raw)
+    (dict_dir / "hybrid-00001.safetensors.zst").write_bytes(comp)
+    raw_path.unlink()
+    (dict_dir / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": len(raw)},
+        "weight_map": {k: "hybrid-00001.safetensors.zst" for k in tensors},
+    }, indent=2))
+    (dict_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    print(f"wrote dict-compressed fixture to {dict_dir}")
+    print(f"  shard raw {len(raw)/1e6:.2f}MB -> zst {len(comp)/1e6:.2f}MB "
+          f"(dict {len(trained.as_bytes())}B)")
+
 
 if __name__ == "__main__":
     main()

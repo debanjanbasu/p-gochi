@@ -410,6 +410,68 @@ mod tests {
         }
     }
 
+    /// The same fixture, compressed the way `compress.py` compresses a shard:
+    /// one zstd-22 pass over the whole shard with a TRAINED dictionary, plus
+    /// the dictionary's RAW bytes next to it.  This exercises the engine's
+    /// dictionary decompression (`Decoder::with_dictionary`) and the raw
+    /// on-disk dictionary form -- the compressor writes raw bytes because
+    /// that is what the zstd crate reads, while Python's
+    /// `ZstdCompressor(dict_data=...)` needs a `ZstdCompressionDict` object.
+    #[test]
+    fn expert_bank_decodes_dict_compressed_artifact() {
+        let dir = fixture_dir().join("with_dict");
+        assert!(
+            dir.exists(),
+            "missing dict fixture {dir:?}; regenerate with \
+             `python kaggle/inkling-compress-v5/make_engine_fixture.py \
+             kaggle/inkling-compress-v5/testdata/v5_expert_fixture`"
+        );
+        assert!(
+            dir.join("zstd.dict").exists(),
+            "the dict fixture must carry the raw dictionary bytes"
+        );
+        let artifact = HybridArtifact::open(&dir).expect("open dict fixture artifact");
+        let base = "model.llm.layers.0.mlp.experts.w13_weight";
+        let bank = ExpertBank::load(&artifact, base).expect("load expert bank");
+        assert_eq!(bank.out_features, 4);
+        assert_eq!(bank.in_features, 256);
+
+        let expected: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(fixture_dir().join("expected.json"))
+                .expect("read expected.json"),
+        )
+        .expect("parse expected.json");
+        let cols = bank.in_features;
+        let want: Vec<Vec<f32>> = expected["values"]
+            .as_array()
+            .expect("values array")
+            .iter()
+            .map(|row| {
+                row.as_array()
+                    .expect("row array")
+                    .iter()
+                    .map(|v| v.as_f64().expect("number") as f32)
+                    .collect()
+            })
+            .collect();
+
+        let w = bank.expert(0).expect("expert 0");
+        let WeightRef::Intn(intn) = w else {
+            panic!("expected an intN expert, got {w:?}");
+        };
+        assert_eq!(intn.layout, crate::intn::IntnLayout::Byte);
+        let dense = intn.to_dense();
+        for (r, row) in want.iter().enumerate() {
+            for (c, want_v) in row.iter().enumerate() {
+                let got = dense[r * cols + c];
+                assert!(
+                    (got - want_v).abs() < 1e-6,
+                    "row {r} col {c}: {got} vs {want_v}"
+                );
+            }
+        }
+    }
+
     /// Build a manifest stub for the layout resolution rules.
     fn manifest_stub(
         artifact_layout: Option<&str>,
