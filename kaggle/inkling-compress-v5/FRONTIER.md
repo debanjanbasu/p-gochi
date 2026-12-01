@@ -69,6 +69,36 @@ The one worthwhile improvement is **byte-per-value int3 g128**: cos 0.9793 at
 It needs only a layout change in the codec and the intN decoder (the codes
 are already byte-addressable), plus a LoRA retrain.
 
+## v5 as shipped — measured projection
+
+The 9.42 GB above was projected from the code stream alone. The full
+projection, including the scale/bias tables and the fixed costs measured on
+the published v4 artifact, is:
+
+| component | bytes |
+|---|---|
+| expert codes (24.46 GB raw, one byte per value, zstd-22 ratio 0.3265) | 7.98 GB |
+| expert scale/bias (0.764 GB raw, ratio 0.5588) | 0.43 GB |
+| dense NVFP4 (1.082 GB raw, ratio 0.42) | 0.45 GB |
+| verbatim side tensors (1.408 GB raw, ratio 0.42) | 0.59 GB |
+| mtp.safetensors.zst | 0.17 GB |
+| aux (tokenizer/config/index) | 0.03 GB |
+| **total** | **9.67 GB** |
+
+**12.1% smaller than v4** (10.99 GB) at cos 0.979 vs 0.983.
+
+Verified against SOURCE TRUTH on real experts:
+
+| matrix | logical shape | cos | zstd-22 code ratio |
+|---|---|---|---|
+| w13 | 2304 x 2304 | 0.9795 | 0.326 |
+| w2 | 2304 x 1152 | 0.9791 | 0.327 |
+
+Note the logical expert shapes: the source stores experts as NVFP4 (two
+values per byte), so the manifest shape `[128, 2304, 1152]` is the PHYSICAL
+byte shape. The logical matrices are 2304x2304 (w13) and 2304x1152 (w2).
+Both are divisible by the 128-value group size.
+
 ## Measurement scripts
 
 - `bakeoff.py` — decode source NVFP4, measure intN codecs vs source
@@ -80,3 +110,6 @@ are already byte-addressable), plus a LoRA retrain.
 - `lossless_source.py` — lossless re-encoding floor
 - `recipe_search.py` — the full zstd-22 recipe sweep (packed vs byte)
 - `zstd22_sizes.py` — packed vs byte at zstd-22 for the top candidates
+- `validate_local.py` — re-measure the shipped recipe and project the total
+- `make_engine_fixture.py` — generate the 2 KB artifact the engine's
+  end-to-end test reads (`testdata/v5_expert_fixture/`)
