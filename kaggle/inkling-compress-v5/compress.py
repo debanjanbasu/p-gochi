@@ -74,6 +74,11 @@ def log(msg: str) -> None:
 
 
 def setup_stack() -> None:
+    # The source is a single 19 GB file.  hf_xet downloads it in chunks,
+    # and high-performance mode fetches many of them concurrently; the
+    # default single-stream download measured ~5 MB/s, which alone is
+    # longer than the whole compression.
+    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     if os.environ.get("LB_SKIP_SETUP"):
         DL.mkdir(parents=True, exist_ok=True)
         return
@@ -82,7 +87,6 @@ def setup_stack() -> None:
                     "transformers", "accelerate", "safetensors",
                     "huggingface_hub", "hf_xet", "packaging", "pyyaml",
                     "zstandard"], check=True)
-    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     DL.mkdir(parents=True, exist_ok=True)
 
 
@@ -189,23 +193,40 @@ def compress_mtp_drafter(args) -> None:
     log("compressing the MTP drafter (mtp.safetensors) with int4_g64 + zstd")
     out_tensors: dict[str, torch.Tensor] = {}
     with safe_open(str(src), framework="pt", device="cpu") as f:
-        for name in sorted(f.keys()):
-            t = f.get_tensor(name)
-            if t.ndim == 2 and min(t.shape) >= 32 and t.numel() >= 2048:
-                w = t.to(torch.float32)
-                e = enc_int4_g64(w)
-                q = dec_int4_g64(e)
-                if w.numel() > 4_000_000:
-                    rp = encode_residual((w - q).cpu(), args.residual_rank)
-                    out_tensors[name + ".res_u"] = rp["res_u"]
-                    out_tensors[name + ".res_s"] = rp["res_s"]
-                    out_tensors[name + ".res_v"] = rp["res_v"]
-                out_tensors[name + ".codes"] = e["codes"]
-                out_tensors[name + ".groups"] = e["groups"]
-                out_tensors[name + ".group_size"] = e["group_size"]
-                out_tensors[name + ".codec"] = e["codec"]
-            else:
-                out_tensors[name] = t.contiguous()
+        names = sorted(f.keys())
+        tensors = {name: f.get_tensor(name) for name in names}
+
+    # The residual SVD is the slow part of the MTP head, and the matrices
+    # are independent.  Encode them concurrently: each worker does its
+    # own int4 encode, decode check and low-rank SVD.
+    def encode_mtp_one(name: str):
+        t = tensors[name]
+        if t.ndim == 2 and min(t.shape) >= 32 and t.numel() >= 2048:
+            w = t.to(torch.float32)
+            e = enc_int4_g64(w)
+            q = dec_int4_g64(e)
+            extra = {}
+            if w.numel() > 4_000_000:
+                rp = encode_residual((w - q).cpu(), args.residual_rank)
+                extra = {name + ".res_u": rp["res_u"],
+                         name + ".res_s": rp["res_s"],
+                         name + ".res_v": rp["res_v"]}
+            extra[name + ".codes"] = e["codes"]
+            extra[name + ".groups"] = e["groups"]
+            extra[name + ".group_size"] = e["group_size"]
+            extra[name + ".codec"] = e["codec"]
+            return extra
+        return {name: t.contiguous()}
+
+    nworkers = args.expert_workers or os.cpu_count() or 1
+    if nworkers > 1 and len(names) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=nworkers) as ex:
+            results = list(ex.map(encode_mtp_one, names))
+    else:
+        results = [encode_mtp_one(n) for n in names]
+    for r in results:
+        out_tensors.update(r)
     raw_path = OUT / "mtp.safetensors"
     out_tensors = {k: v.contiguous() for k, v in out_tensors.items()}
     save_file(out_tensors, str(raw_path))

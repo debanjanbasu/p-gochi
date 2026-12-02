@@ -7,7 +7,7 @@ set -euo pipefail
 
 OUT_DIR="${1:?usage: publish_v5.sh <output_dir> [notes]}"
 SLUG="debanjanbasuaus/littlebit2-inkling2mini-v5"
-NOTES="${2:-v5: NVFP4 dense + int3 g128 byte-layout experts + rank-16 residual, zstd-19 (19.53GB source -> ~9GB)}"
+NOTES="${2:-v5: NVFP4 dense + int3 g128 byte-layout experts + rank-16 residual, zstd-22 (19.53GB source -> ~9GB)}"
 
 echo "==> dataset contents:"
 ls -la "${OUT_DIR}"

@@ -1,40 +1,40 @@
 #!/usr/bin/env bash
-# Download the four v5 layer chunks, merge them into one artifact, and
-# publish it as a Kaggle dataset.
+# Merge the four local v5 layer chunks into one artifact and publish it
+# as a Kaggle dataset.
 #
-# The chunks are the `output/` directories of the four TPU compressor
-# kernels (littlebit2-inkling2mini-v5-t0..t3).  Each one holds a
-# zstd-compressed shard; merge_chunks.py combines the shards, indexes and
-# manifests.
+# The chunks are the `output/` directories of the four local compressor
+# runs (t0 = layers 0-5, t1 = 6-11, t2 = 12-17, t3 = 18-23).  Each
+# holds one or more zstd-compressed shards plus an index and a manifest.
+#
+# The merge works on the DECOMPRESSED shards, because the merged index
+# has to point every tensor at the shard that holds it, and the shard
+# names have to be unique across chunks.
 set -euo pipefail
 cd /Users/debanjanbasu/MyProjects/p-gochi
 
-WORK="/tmp/v5_chunks"
-MERGED="/tmp/v5_merged"
-SLUG="debanjanbasuaus/littlebit2-inkling2mini-v5"
+ROOT="${LB_ROOT:-/tmp/lb_full}"
+MERGED="${MERGED_DIR:-/tmp/v5_merged}"
+PY=".venv/bin/python"
 
-rm -rf "${WORK}" "${MERGED}"
-mkdir -p "${WORK}"
-
-for tag in t0 t1 t2 t3; do
-  slug="debanjanbasuaus/littlebit2-inkling2mini-v5-${tag}"
-  d="${WORK}/${tag}"
-  echo "==> downloading ${slug}"
-  mkdir -p "${d}"
-  ./kaggle/with_kaggle_auth.sh kaggle kernels output "${slug}" -p "${d}" 2>&1 | tail -2
-  ls -la "${d}"
-done
+rm -rf "${MERGED}"
+mkdir -p "${MERGED}"
 
 echo "==> decompressing the chunk shards"
-# Each chunk's shard is zstd-22 compressed.  merge_chunks.py works on
-# plain safetensors, so decompress each one next to it.
-.venv/bin/python - <<'PY'
-import glob, os, zstandard as zstd
-for z in sorted(glob.glob("/tmp/v5_chunks/*/*.zst")):
+for tag in t0 t1 t2 t3; do
+  d="${ROOT}/${tag}/output"
+  if [ ! -d "${d}" ]; then
+    echo "!! missing chunk ${d}" >&2
+    exit 1
+  fi
+  "${PY}" - "$d" <<'PYEOF'
+import glob, os, sys
+import zstandard as zstd
+d = sys.argv[1]
+for z in sorted(glob.glob(os.path.join(d, "*.zst"))):
     raw = z[:-4]
     print(f"  {os.path.basename(z)} -> {os.path.basename(raw)}")
+    dp = os.path.join(d, "zstd.dict")
     dctx = zstd.ZstdDecompressor()
-    dp = os.path.join(os.path.dirname(z), "zstd.dict")
     if os.path.exists(dp):
         dctx = zstd.ZstdDecompressor(
             dict_data=zstd.ZstdCompressionDict(open(dp, "rb").read()))
@@ -46,30 +46,32 @@ for z in sorted(glob.glob("/tmp/v5_chunks/*/*.zst")):
                     break
                 w.write(chunk)
     os.remove(z)
-PY
+PYEOF
+done
 
 echo "==> merging"
-.venv/bin/python kaggle/inkling-compress-v5/merge_chunks.py "${MERGED}" \
-  "${WORK}"/t0 "${WORK}"/t1 "${WORK}"/t2 "${WORK}"/t3
+"${PY}" kaggle/inkling-compress-v5/merge_chunks.py "${MERGED}" \
+  "${ROOT}/t0/output" "${ROOT}/t1/output" \
+  "${ROOT}/t2/output" "${ROOT}/t3/output"
 
 # The aux files (config, tokenizer) come from any chunk.
 for f in config.json generation_config.json hf_quant_config.json tokenizer.json \
          tokenizer_config.json special_tokens_map.json chat_template.jinja \
-         vocab.json merges.txt; do
-  for d in "${WORK}"/*/; do
-    if [ -f "${d}${f}" ]; then
-      cp "${d}${f}" "${MERGED}/"
+         processor_config.json vocab.json merges.txt; do
+  for tag in t0 t1 t2 t3; do
+    if [ -f "${ROOT}/${tag}/output/${f}" ]; then
+      cp "${ROOT}/${tag}/output/${f}" "${MERGED}/"
       break
     fi
   done
 done
 
-# The MTP head: whichever chunk compressed it.  The compressor writes it
-# on every run, so take the first one found.
-for d in "${WORK}"/*/; do
-  if [ -f "${d}mtp.safetensors.zst" ]; then
-    cp "${d}mtp.safetensors.zst" "${MERGED}/"
-    echo "==> MTP head from ${d}"
+# The MTP head: the compressor writes it on every run, so take the
+# first one found.
+for tag in t0 t1 t2 t3; do
+  if [ -f "${ROOT}/${tag}/output/mtp.safetensors.zst" ]; then
+    cp "${ROOT}/${tag}/output/mtp.safetensors.zst" "${MERGED}/"
+    echo "==> MTP head from ${tag}"
     break
   fi
 done
@@ -77,7 +79,7 @@ done
 ls -la "${MERGED}"
 du -sh "${MERGED}"
 
-echo "==> publishing ${SLUG}"
+echo "==> publishing"
 ./kaggle/with_kaggle_auth.sh ./kaggle/publish_v5.sh "${MERGED}"
 
 echo "==> PUBLISH_DONE"
