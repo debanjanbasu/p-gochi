@@ -69,7 +69,7 @@ class ShardReader:
 
     _DTYPES = {
         "U8": torch.uint8, "I32": torch.int32, "F16": torch.float16,
-        "BF16": torch.bfloat16, "F32": torch.float32, "F8_E4M3": torch.uint8,
+        "BF16": torch.bfloat16, "F32": torch.float32, "F8_E4M3": torch.float8_e4m3fn,
         "I64": torch.int64, "BOOL": torch.bool,
     }
 
@@ -138,18 +138,29 @@ def open_artifact(artifact_dir: str | Path) -> dict[str, ShardReader]:
 
 def decode_nvfp4_dense(codes_u8: torch.Tensor, scale_f8: torch.Tensor,
                        amax: torch.Tensor | None, denom: torch.Tensor | None,
-                       rows: int, cols: int) -> torch.Tensor:
+                       rows: int, cols: int,
+                       true_cols: int | None = None) -> torch.Tensor:
     half = codes_u8.reshape(rows, -1)
     lo = (half & 0x0F).long()
     hi = (half >> 4).long()
     codes = torch.stack([lo, hi], dim=-1).reshape(rows, cols)
     vals = _FP4[codes]
-    sc = e4m3_decode(scale_f8.reshape(rows, -1).reshape(-1).to(torch.uint8)).reshape(rows, -1)
+    # The scales are stored as float8_e4m3fn VALUES (the same convention
+    # as the source checkpoint's expert scales and nvfp4.decode_nvfp4):
+    # interpret the bits through the float8 dtype, NOT as raw ue8m0-style
+    # bytes -- decoding them with the bit table scrambles every scale.
+    if scale_f8.dtype == torch.uint8:
+        scale_f8 = scale_f8.view(torch.float8_e4m3fn)
+    sc = scale_f8.reshape(rows, -1).float()
     sc = sc.repeat_interleave(16, dim=1)[:, :cols]
     w = vals * sc
     if amax is not None and denom is not None:
         scale = (amax.reshape(-1)[0] / denom.reshape(-1)[0].float().clamp_min(1e-12)).float()
         w = w * scale
+    # The encoder zero-pads the columns up to a multiple of BLOCK*2=32
+    # (e.g. 1200 -> 1216); hand the caller back the real width.
+    if true_cols is not None and true_cols < cols:
+        w = w[:, :true_cols]
     return w.to(torch.float32)
 
 
@@ -359,7 +370,8 @@ def load_dense_weights(model: torch.nn.Module, artifact_dir: str | Path,
         amax = shard.tensor(amax_key) if shard.has(amax_key) else None
         denom = shard.tensor(denom_key) if shard.has(denom_key) else None
         rows, cols = codes.shape[0], codes.shape[1] * 2
-        w = decode_nvfp4_dense(codes, scale, amax, denom, rows, cols)
+        w = decode_nvfp4_dense(codes, scale, amax, denom, rows, cols,
+                               true_cols=param.shape[1] if param.dim() == 2 else None)
         param = params[hf]
         if param.is_meta:
             new = torch.empty(param.shape, dtype=torch.float32)
@@ -394,13 +406,14 @@ def load_dense_weights(model: torch.nn.Module, artifact_dir: str | Path,
             amax = shard.tensor(name + "_amax") if (name + "_amax") in wm and shard.has(name + "_amax") else None
             denom = shard.tensor(name + "_denom") if (name + "_denom") in wm and shard.has(name + "_denom") else None
             rows, cols = codes.shape[0], codes.shape[1] * 2
-            w = decode_nvfp4_dense(codes, scale, amax, denom, rows, cols)
             hf = artifact_to_hf(base)
             params = dict(model.named_parameters())
             if hf not in params:
                 stats["skipped"] += 1
                 continue
             param = params[hf]
+            w = decode_nvfp4_dense(codes, scale, amax, denom, rows, cols,
+                                   true_cols=param.shape[1] if param.dim() == 2 else None)
             if param.is_meta:
                 new = torch.empty(param.shape, dtype=torch.float32)
                 parent_path, _, attr = hf.rpartition(".")

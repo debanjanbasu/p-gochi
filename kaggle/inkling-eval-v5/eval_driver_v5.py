@@ -293,8 +293,11 @@ def compare_against_source(artifact: Path, sample_experts: int = 2,
                        name + ".weight.weight_outer_scale_denominator")
                    if wm.get(name + ".weight.weight_outer_scale_denominator") else None)
         rows, cols = scale.shape[0], codes.shape[1] * 2
-        got = decode_nvfp4_dense(codes, scale, amax_t, denom_t, rows, cols)
         src_t = _remote_tensor(url, header, data_start, src_name).to(torch.float32)
+        # The encoder zero-pads columns to a multiple of 32; trim the
+        # decode back to the source's real width.
+        got = decode_nvfp4_dense(codes, scale, amax_t, denom_t, rows, cols,
+                                 true_cols=src_t.shape[1] if src_t.dim() == 2 else None)
         if tuple(src_t.shape) != tuple(got.shape):
             results["dense"].append({"param": name, "error":
                                      f"shape {tuple(got.shape)} vs {tuple(src_t.shape)}"})

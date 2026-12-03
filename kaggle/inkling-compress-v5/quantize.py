@@ -56,38 +56,74 @@ def enc_nvfp4(w: torch.Tensor, denom: float = 2688.0) -> dict[str, torch.Tensor]
 # INT4_G64 (affine int4, group 64, half2 scale+bias) — nano-ai format
 # --------------------------------------------------------------------------
 def enc_int4_g64(w: torch.Tensor, group: int = 64) -> dict[str, torch.Tensor]:
+    """Affine int4, group 64, half2 scale+bias.
+
+    Vectorized over rows, groups and clip candidates.  The scalar
+    version ran a Python loop over every (row, group) pair and tried
+    five clip values in each, which on the MTP head's 201024x256
+    markov matrix was millions of per-group tensor operations.
+
+    The per-group arithmetic is kept in float64 and the reciprocal in
+    float64, exactly as the scalar version's Python floats did; doing
+    it in float32 changes the float16 scale/bias rounding and flips a
+    quarter of the codes.
+    """
     w = w.to(torch.float32)
     rows, cols = w.shape
     ng = math.ceil(cols / group)
     codes = torch.zeros(rows, ng * (group // 2), dtype=torch.uint8)
     scales = torch.zeros(rows, ng, 2, dtype=torch.float16)
-    for r in range(rows):
-        row = w[r]
-        for g in range(ng):
-            s = g * group
-            e = min(s + group, cols)
-            grp = row[s:e]
-            if grp.numel() < group:
-                grp = torch.cat([grp, torch.zeros(group - grp.numel)])
-            mn, mx = float(grp.min()), float(grp.max())
-            mid = 0.5 * (mn + mx)
-            half = 0.5 * (mx - mn)
-            best = None
-            for clip in (1.0, 0.98, 0.96, 0.94, 0.92):
-                c_mn = clip * -half + mid
-                c_mx = clip * half + mid
-                bs = torch.tensor(c_mn, dtype=torch.float16)
-                sc = torch.tensor((c_mx - bs.item()) / 15.0, dtype=torch.float16)
-                inv = 1.0 / sc.item() if sc.item() > 0 else 0.0
-                q = ((grp - bs.item()) * inv).round().clamp(0, 15)
-                err = float(((grp - (q * sc.item() + bs.item())) ** 2).sum())
-                if best is None or err < best[0]:
-                    best = (err, sc, bs, q)
-            _, sc, bs, q = best
-            scales[r, g, 0] = sc
-            scales[r, g, 1] = bs
-            q = q.to(torch.uint8).reshape(-1, 2)
-            codes[r, g * (group // 2):(g + 1) * (group // 2)] = q[:, 0] | (q[:, 1] << 4)
+
+    # Pad the columns to a whole number of groups.
+    pad = ng * group - cols
+    if pad:
+        w = torch.cat([w, torch.zeros(rows, pad, device=w.device, dtype=w.dtype)], dim=1)
+    # [rows, ng, group]
+    grp = w.reshape(rows, ng, group)
+
+    # The scalar version used Python floats (float64) for the group
+    # statistics and the clip geometry.
+    mn = grp.amin(dim=-1).to(torch.float64)
+    mx = grp.amax(dim=-1).to(torch.float64)
+    mid = 0.5 * (mn + mx)
+    half = 0.5 * (mx - mn)
+
+    best_err = None
+    best_sc = None
+    best_bs = None
+    best_q = None
+    for clip in (1.0, 0.98, 0.96, 0.94, 0.92):
+        c_mn = clip * -half + mid
+        c_mx = clip * half + mid
+        # The scale and bias are stored as float16, so round them the
+        # same way the scalar version did before using them.
+        bs = c_mn.to(torch.float16)
+        sc = ((c_mx - bs.to(torch.float64)) / 15.0).to(torch.float16)
+        # The scalar version multiplied the float32 group by Python
+        # floats, so the product is float32 -- but the reciprocal was
+        # computed in float64 first.
+        bs_f = bs.to(torch.float32)
+        sc_f = sc.to(torch.float32)
+        inv = torch.where(sc.to(torch.float64) > 0,
+                          1.0 / sc.to(torch.float64),
+                          torch.zeros_like(sc.to(torch.float64))).to(torch.float32)
+        q = ((grp - bs_f.unsqueeze(-1)) * inv.unsqueeze(-1)).round().clamp(0, 15)
+        err = ((grp - (q * sc_f.unsqueeze(-1) + bs_f.unsqueeze(-1))) ** 2).sum(dim=-1)
+        if best_err is None:
+            best_err, best_sc, best_bs, best_q = err, sc, bs, q
+        else:
+            # Ties keep the earlier (larger) clip, matching the scalar
+            # version's strict `err < best[0]` comparison.
+            better = err < best_err
+            best_err = torch.where(better, err, best_err)
+            best_sc = torch.where(better, sc, best_sc)
+            best_bs = torch.where(better, bs, best_bs)
+            best_q = torch.where(better.unsqueeze(-1), q, best_q)
+
+    scales[..., 0] = best_sc
+    scales[..., 1] = best_bs
+    q = best_q.to(torch.uint8).reshape(rows, ng, group // 2, 2)
+    codes = (q[..., 0] | (q[..., 1] << 4)).reshape(rows, ng * (group // 2))
     return {
         "codes": codes,            # U8 [rows, ng*group/2]
         "groups": scales,          # F16 [rows, ng, 2]

@@ -123,6 +123,17 @@ def download_index() -> dict:
 
 
 def download_file(name: str) -> Path:
+    """Fetch one source file into DL, reusing an existing local copy.
+
+    `hf_hub_download` manages `local_dir` itself: when it finds a file it
+    did not create, it treats it as stale and re-downloads (and can
+    delete it).  A file fetched by curl -- which is restart-safe, unlike
+    the hub's cache -- would be thrown away and re-fetched on every run.
+    So check for the file first and only fall back to the hub.
+    """
+    dest = DL / name
+    if dest.is_file() and dest.stat().st_size > 0:
+        return dest
     from huggingface_hub import hf_hub_download
     return Path(hf_hub_download(repo_id=SRC, filename=name, local_dir=str(DL)))
 
@@ -530,9 +541,12 @@ def main() -> None:
                                     threads=nthreads)
             return c.compress(raw_bytes)
 
-        chunks = [raw_bytes[i:i + CHUNK] for i in range(0, len(raw_bytes), CHUNK)]
+        # memoryview slices, not bytes slices: the shard is several GB and
+        # a bytes slice would copy the whole buffer a second time.
+        view = memoryview(raw_bytes)
+        chunks = [view[i:i + CHUNK] for i in range(0, len(raw_bytes), CHUNK)]
 
-        def one(chunk: bytes) -> bytes:
+        def one(chunk) -> bytes:
             c = zstd.ZstdCompressor(level=args.zstd_level, dict_data=zstd_dict)
             return c.compress(chunk)
 
@@ -623,14 +637,22 @@ def main() -> None:
                     # in parallel: one chunk per worker, each on its own
                     # device.  The chunks are concatenated in row order,
                     # so the result is identical to the serial version.
+                    #
+                    # NVFP4's scale carries the global factor denom/amax,
+                    # so every chunk MUST be encoded against the SAME
+                    # whole-matrix amax: encoding each chunk with its own
+                    # amax and then storing the max makes the other chunks
+                    # decode at the wrong magnitude (the unembed decoded
+                    # 1.93x too large that way).  Pass 1 computes the
+                    # global amax, pass 2 encodes with it.
                     CH = 4096
                     row_starts = list(range(0, shape[0], CH))
+                    g_amax = float(W.abs().max())
 
                     def encode_rows(r0: int):
                         w = W[r0:r0 + CH].to(next_device())
-                        e = encode_nvfp4(w)
-                        return (e["weight"].cpu(), e["weight_scale"].cpu(),
-                                e["weight_amax"].cpu())
+                        e = encode_nvfp4(w, denom=2688.0, amax=g_amax)
+                        return (e["weight"].cpu(), e["weight_scale"].cpu())
 
                     nworkers = args.expert_workers or os.cpu_count() or 1
                     if nworkers > 1 and len(row_starts) > 1:
@@ -641,11 +663,10 @@ def main() -> None:
                         encoded = [encode_rows(r0) for r0 in row_starts]
                     packs = [e[0] for e in encoded]
                     scales = [e[1] for e in encoded]
-                    amaxes = [e[2] for e in encoded]
                     enc = {
                         "weight": torch.cat(packs, 0),
                         "weight_scale": torch.cat(scales, 0),
-                        "weight_amax": torch.cat(amaxes, 0).max().reshape(1),
+                        "weight_amax": torch.tensor([g_amax], dtype=torch.float32),
                         "weight_outer_scale_denominator": torch.tensor([2688.0]),
                     }
                     for suf, t in ((".weight", enc["weight"]), (".weight_scale", enc["weight_scale"]),
