@@ -178,6 +178,8 @@ def main() -> None:
     ap.add_argument("--train_zstd_dict", action="store_true")
     ap.add_argument("--dict_size", type=int, default=1 << 20)
     ap.add_argument("--max_shard_bytes", type=int, default=4_000_000_000)
+    ap.add_argument("--keep_source", action="store_true",
+                    help="keep the downloaded source shards (debug)")
     args = ap.parse_args()
 
     setup_stack()
