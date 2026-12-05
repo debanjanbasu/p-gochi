@@ -44,6 +44,7 @@ pub mod lossless;
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 pub mod metal;
 pub mod model;
+pub mod qwen4;
 pub mod nvfp4;
 pub mod ops;
 pub mod quant;
