@@ -74,10 +74,13 @@ def setup_stack() -> None:
         DL.mkdir(parents=True, exist_ok=True)
         return
     log("installing/verifying the ML stack")
+    # NEVER re-install torch here: the Kaggle image ships a CUDA torch, and
+    # `pip install torch --index-url .../whl/cpu` would download a ~900 MB
+    # CPU wheel AND replace the CUDA build, silently disabling the GPUs.
+    # Only the small pure-Python deps are (re)installed.
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--upgrade",
                     "safetensors", "huggingface_hub", "hf_xet", "packaging",
-                    "pyyaml", "zstandard", "torch", "--index-url",
-                    "https://download.pytorch.org/whl/cpu"], check=True)
+                    "pyyaml", "zstandard"], check=True)
     os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     DL.mkdir(parents=True, exist_ok=True)
 
