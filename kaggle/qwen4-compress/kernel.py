@@ -1226,10 +1226,10 @@ def _kernel_main() -> None:
         "--expert_group", "128",
         "--ple_bits", "4",
         "--code_layout", "byte",
-        "--layers", "10-19",
+        "--layers", layer_range,
         "--families", "text,ple,mtp,vision",
         "--zstd_level", "22",
-        "--zstd_threads", "1",
+        "--zstd_threads", "4",
         "--train_zstd_dict",
     ]
     try:

@@ -30,6 +30,9 @@ def strip_main_guard(src: str) -> str:
 
 
 def main() -> None:
+    import sys
+    # Optional build-time layer range: `python3 build_kernel.py 10-19`.
+    layer_range = sys.argv[1] if len(sys.argv) > 1 else "0-9"
     shim = '''
 
 # Point the inlined module names at this file so `from X import ...` resolves.
@@ -64,10 +67,10 @@ def _kernel_main() -> None:
         "--expert_group", "128",
         "--ple_bits", "4",
         "--code_layout", "byte",
-        "--layers", "10-19",
+        "--layers", layer_range,
         "--families", "text,ple,mtp,vision",
         "--zstd_level", "22",
-        "--zstd_threads", "1",
+        "--zstd_threads", "4",
         "--train_zstd_dict",
     ]
     try:
