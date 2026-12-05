@@ -545,8 +545,16 @@ def _snap(x: torch.Tensor) -> torch.Tensor:
     return torch.sign(x) * best
 
 
-def encode_nvfp4(w: torch.Tensor, denom: float = DENOM) -> dict[str, torch.Tensor]:
-    """Encode a 2-D float matrix as NVFP4. Returns codes/scale/amax/denom."""
+def encode_nvfp4(w: torch.Tensor, denom: float = DENOM,
+                 amax: float | None = None) -> dict[str, torch.Tensor]:
+    """Encode a 2-D float matrix as NVFP4. Returns codes/scale/amax/denom.
+
+    ``amax`` overrides the whole-matrix abs-max.  Callers that encode a
+    matrix in row chunks MUST pass the matrix's global amax here: the
+    stored scale carries the factor ``denom/amax``, so chunks encoded
+    with their own local amax decode at the wrong magnitude when the
+    per-tensor amax that is stored is a different value.
+    """
     w = w.to(torch.float32)
     rows, cols = w.shape
     rows_orig, cols_orig = rows, cols
@@ -554,7 +562,7 @@ def encode_nvfp4(w: torch.Tensor, denom: float = DENOM) -> dict[str, torch.Tenso
     if pad:
         w = torch.cat([w, torch.zeros(rows, pad, device=w.device)], dim=1)
         cols += pad
-    amax = float(w.abs().max())
+    amax = float(w.abs().max()) if amax is None else float(amax)
     blocks = w.reshape(rows, cols // BLOCK, BLOCK)
     blk_amax = blocks.abs().amax(dim=-1)                      # [rows, cols/16]
     # true per-block scale, then the stored scale carries the global factor
@@ -1621,21 +1629,26 @@ def main() -> None:
                 # ---- dense 2-D -> NVFP4 ----
                 if kind == "matrix2d":
                     W = f.get_tensor(name).to(torch.float32)
-                    # chunk rows to bound memory
+                    # chunk rows to bound memory.  NVFP4's scale carries the
+                    # global factor denom/amax, so every chunk MUST be
+                    # encoded against the SAME whole-matrix amax: encoding
+                    # each chunk with its own amax and then storing the max
+                    # makes the other chunks decode at the wrong magnitude
+                    # (the unembed decoded 1.93x too large that way).
                     enc_all = {}
                     row = 0
                     CH = 4096
-                    packs, scales, amaxes = [], [], []
+                    g_amax = float(W.abs().max())
+                    packs, scales = [], []
                     for r0 in range(0, shape[0], CH):
                         w = W[r0:r0 + CH]
-                        e = encode_nvfp4(w.to(next_device()))
+                        e = encode_nvfp4(w.to(next_device()), denom=2688.0, amax=g_amax)
                         packs.append(e["weight"].cpu())
                         scales.append(e["weight_scale"].cpu())
-                        amaxes.append(e["weight_amax"])
                     enc = {
                         "weight": torch.cat(packs, 0),
                         "weight_scale": torch.cat(scales, 0),
-                        "weight_amax": torch.cat(amaxes, 0).max().reshape(1),
+                        "weight_amax": torch.tensor([g_amax], dtype=torch.float32),
                         "weight_outer_scale_denominator": torch.tensor([2688.0]),
                     }
                     for suf, t in ((".weight", enc["weight"]), (".weight_scale", enc["weight_scale"]),

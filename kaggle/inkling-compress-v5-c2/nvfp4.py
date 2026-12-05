@@ -39,8 +39,16 @@ def _snap(x: torch.Tensor) -> torch.Tensor:
     return torch.sign(x) * best
 
 
-def encode_nvfp4(w: torch.Tensor, denom: float = DENOM) -> dict[str, torch.Tensor]:
-    """Encode a 2-D float matrix as NVFP4. Returns codes/scale/amax/denom."""
+def encode_nvfp4(w: torch.Tensor, denom: float = DENOM,
+                 amax: float | None = None) -> dict[str, torch.Tensor]:
+    """Encode a 2-D float matrix as NVFP4. Returns codes/scale/amax/denom.
+
+    ``amax`` overrides the whole-matrix abs-max.  Callers that encode a
+    matrix in row chunks MUST pass the matrix's global amax here: the
+    stored scale carries the factor ``denom/amax``, so chunks encoded
+    with their own local amax decode at the wrong magnitude when the
+    per-tensor amax that is stored is a different value.
+    """
     w = w.to(torch.float32)
     rows, cols = w.shape
     rows_orig, cols_orig = rows, cols
@@ -48,7 +56,7 @@ def encode_nvfp4(w: torch.Tensor, denom: float = DENOM) -> dict[str, torch.Tenso
     if pad:
         w = torch.cat([w, torch.zeros(rows, pad, device=w.device)], dim=1)
         cols += pad
-    amax = float(w.abs().max())
+    amax = float(w.abs().max()) if amax is None else float(amax)
     blocks = w.reshape(rows, cols // BLOCK, BLOCK)
     blk_amax = blocks.abs().amax(dim=-1)                      # [rows, cols/16]
     # true per-block scale, then the stored scale carries the global factor
